@@ -62,17 +62,31 @@ struct RuntimeUpdateSheetView: View {
             }
             .padding(.bottom, 16)
 
-            // Version summary bar
-            HStack(spacing: 12) {
-                versionBadge(label: "当前本地版本", value: currentVersionLabel, highlight: false)
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.45))
-                versionBadge(
-                    label: "云端最新版本",
-                    value: manifest.map { "v\($0.version)" } ?? (manager.isCheckingUpdate ? "检测中..." : "未获取"),
-                    highlight: true
-                )
+            // Version summary: Launcher App vs Wine Runtime clearly separated
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    versionBadge(label: "启动器本体（当前）", value: "v\(manager.currentLauncherVersion)", highlight: false)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.45))
+                    versionBadge(
+                        label: "启动器本体（云端）",
+                        value: manifest?.launcherLatest.map { "v\($0.version)" } ?? "v\(manager.currentLauncherVersion)",
+                        highlight: manager.hasLauncherUpdate
+                    )
+                }
+
+                HStack(spacing: 12) {
+                    versionBadge(label: "Wine 运行时（当前）", value: currentVersionLabel, highlight: false)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.45))
+                    versionBadge(
+                        label: "Wine 运行时（云端）",
+                        value: manifest.map { "v\($0.version)" } ?? (manager.isCheckingUpdate ? "检测中..." : "未获取"),
+                        highlight: manager.hasRuntimeUpdate
+                    )
+                }
             }
             .padding(.bottom, 14)
 

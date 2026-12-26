@@ -28,13 +28,17 @@ final class WineContainerManager: ObservableObject {
     @Published var showUpdateSheet: Bool = false
     @Published var showSettingsSheet: Bool = false
 
-    // MARK: - macOS Permissions State
+    // MARK: - macOS Permissions & Demo Mode State
     @Published var microphonePermissionState: MacOSPermissionState = .unknown
     @Published var inputMonitoringPermissionState: MacOSPermissionState = .unknown
     @Published var permissionStatusMessage: String? = nil
+    @Published var demoModeNextLaunchArmed: Bool = false
 
-    let paths = ContainerPaths()
+    let paths: ContainerPaths
     private let runtimeUpdater = RuntimeUpdater()
+    private nonisolated let exitPrefixPath: String
+    private nonisolated let exitStateURL: URL
+    private nonisolated let exitIsDemo: Bool
 
     private var timer: Timer?
     private var launchStartedAt: Date?
@@ -48,15 +52,36 @@ final class WineContainerManager: ObservableObject {
     private var manualInstallFinished: Bool = false
 
     init() {
-        let loaded = Self.loadState(from: ContainerPaths().stateURL)
+        let enterDemo = DemoModePreferences.consumeNextLaunchDemoFlag()
+        if enterDemo {
+            // Wipe ONLY the isolated demo sandbox so recording starts cleanly from 0 (never touches real Val-Wine/)
+            let demoRoot = ContainerPaths.demoRootURL()
+            try? FileManager.default.removeItem(at: demoRoot)
+        }
+        let resolvedPaths = ContainerPaths(isDemoSession: enterDemo)
+        self.paths = resolvedPaths
+        self.exitPrefixPath = resolvedPaths.prefixURL.path
+        self.exitStateURL = resolvedPaths.stateURL
+        self.exitIsDemo = enterDemo
+
+        let loaded = Self.loadState(from: resolvedPaths.stateURL)
         self.state = loaded
-        self.runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: loaded.customRuntimePath)
-        self.localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: paths)?.version ?? loaded.installedRuntimeVersion
+        self.demoModeNextLaunchArmed = DemoModePreferences.isNextLaunchDemoArmed
+        self.runtimeInfo = RuntimeResolver.resolve(paths: resolvedPaths, customPath: loaded.customRuntimePath)
+        self.localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: resolvedPaths)?.version ?? loaded.installedRuntimeVersion
         refreshInitialPhase()
         refreshMacOSPermissionStates()
         Task { [weak self] in
             await self?.checkForRuntimeUpdates(silent: true)
         }
+    }
+
+    var isRunningInDemoSession: Bool {
+        paths.isDemoSession
+    }
+
+    var hasDemoCacheOnDisk: Bool {
+        FileManager.default.fileExists(atPath: ContainerPaths.demoRootURL().path)
     }
 
     var currentLauncherVersion: String {
@@ -1412,10 +1437,10 @@ final class WineContainerManager: ObservableObject {
 
     /// Synchronous cleanup for applicationWillTerminate
     nonisolated func cleanupOnAppExitSync() {
-        let paths = ContainerPaths()
-        let loaded = Self.loadStateSync(from: paths.stateURL)
-        let runtime = RuntimeResolver.resolve(paths: paths, customPath: loaded.customRuntimePath)
-        Self.killContainerProcessesSync(runtime: runtime, prefixPath: paths.prefixURL.path)
+        let exitPaths = ContainerPaths(isDemoSession: exitIsDemo)
+        let loaded = Self.loadStateSync(from: exitStateURL)
+        let runtime = RuntimeResolver.resolve(paths: exitPaths, customPath: loaded.customRuntimePath)
+        Self.killContainerProcessesSync(runtime: runtime, prefixPath: exitPrefixPath)
     }
 
     nonisolated private static func loadStateSync(from url: URL) -> ContainerState {
@@ -1559,6 +1584,68 @@ final class WineContainerManager: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    // MARK: - Tutorial Demo Mode Controls (Isolated Val-Wine-Demo Sandbox)
+
+    func setDemoModeNextLaunch(_ enabled: Bool) {
+        DemoModePreferences.isNextLaunchDemoArmed = enabled
+        demoModeNextLaunchArmed = enabled
+        statusBannerMessage = enabled
+            ? "已开启演示模式：下次启动将从 0 开始完整安装流程（原容器与游戏绝不受影响）"
+            : "已关闭下次启动演示模式"
+    }
+
+    func restartIntoFreshDemoMode() {
+        guard !phase.isRunningOrTransitioning else {
+            errorMessage = "请先关闭正在运行的游戏，再重启进入演示模式。"
+            return
+        }
+        DemoModePreferences.isNextLaunchDemoArmed = true
+        demoModeNextLaunchArmed = true
+        relaunchSelfApp()
+    }
+
+    func exitDemoModeAndRestoreNormalContainer() {
+        guard !phase.isRunningOrTransitioning else {
+            errorMessage = "请先关闭正在运行的游戏，再退出演示模式。"
+            return
+        }
+        DemoModePreferences.isNextLaunchDemoArmed = false
+        demoModeNextLaunchArmed = false
+        relaunchSelfApp()
+    }
+
+    func clearDemoCacheDirectory() {
+        guard !isRunningInDemoSession else {
+            restartIntoFreshDemoMode()
+            return
+        }
+        let demoRoot = ContainerPaths.demoRootURL()
+        try? FileManager.default.removeItem(at: demoRoot)
+        objectWillChange.send()
+        statusBannerMessage = "已清理演示模式临时目录（Val-Wine-Demo）"
+    }
+
+    private func relaunchSelfApp() {
+        let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        let escaped = "'" + bundlePath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let cmd = """
+        for _ in $(seq 1 80); do
+            if ! kill -0 \(pid) 2>/dev/null; then break; fi
+            sleep 0.1
+        done
+        /usr/bin/open -n \(escaped)
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = ["-c", cmd]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        NSApp.terminate(nil)
     }
 
     /// Clean stale Electron singleton locks inside the independent prefix only (prevents ACLOS error 183 bounce)

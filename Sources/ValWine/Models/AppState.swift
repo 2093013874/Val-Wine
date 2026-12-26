@@ -98,10 +98,34 @@ enum LauncherPhase: Equatable {
     }
 }
 
+/// Persisted UserDefaults flags for one-shot tutorial recording Demo Mode
+enum DemoModePreferences {
+    private static let nextLaunchDemoKey = "ValWine.demoModeNextLaunch"
+
+    static var isNextLaunchDemoArmed: Bool {
+        get { UserDefaults.standard.bool(forKey: nextLaunchDemoKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: nextLaunchDemoKey)
+            UserDefaults.standard.synchronize()
+        }
+    }
+
+    /// Consumes the one-shot flag at startup so the launch after recording automatically returns to normal container.
+    static func consumeNextLaunchDemoFlag() -> Bool {
+        let armed = UserDefaults.standard.bool(forKey: nextLaunchDemoKey)
+        if armed {
+            UserDefaults.standard.set(false, forKey: nextLaunchDemoKey)
+            UserDefaults.standard.synchronize()
+        }
+        return armed
+    }
+}
+
 /// Canonical paths for the completely isolated Val-Wine container
 struct ContainerPaths {
     static let officialDownloadURL = URL(string: "https://val.qq.com/download.html")!
 
+    let isDemoSession: Bool
     let rootURL: URL
     let managedRuntimeURL: URL
     let prefixURL: URL
@@ -115,10 +139,20 @@ struct ContainerPaths {
     let dxmtConfigURL: URL
     let stateURL: URL
 
-    init(fileManager: FileManager = .default) {
-        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+    static func appSupportBaseURL(fileManager: FileManager = .default) -> URL {
+        fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-        self.rootURL = appSupport.appendingPathComponent("Val-Wine", isDirectory: true)
+    }
+
+    static func demoRootURL(fileManager: FileManager = .default) -> URL {
+        appSupportBaseURL(fileManager: fileManager).appendingPathComponent("Val-Wine-Demo", isDirectory: true)
+    }
+
+    init(isDemoSession: Bool = false, fileManager: FileManager = .default) {
+        self.isDemoSession = isDemoSession
+        let appSupport = Self.appSupportBaseURL(fileManager: fileManager)
+        let folderName = isDemoSession ? "Val-Wine-Demo" : "Val-Wine"
+        self.rootURL = appSupport.appendingPathComponent(folderName, isDirectory: true)
         self.managedRuntimeURL = rootURL.appendingPathComponent("runtime", isDirectory: true)
         self.prefixURL = rootURL.appendingPathComponent("prefix", isDirectory: true)
         self.gamesURL = rootURL.appendingPathComponent("games", isDirectory: true)
@@ -169,22 +203,27 @@ enum RuntimeResolver {
     static func resolve(paths: ContainerPaths, customPath: String? = nil) -> WineRuntimeInfo? {
         var candidates: [(URL, String)] = []
 
-        // 1. Explicit developer/user environment override
-        if let envPath = ProcessInfo.processInfo.environment["VAL_WINE_RUNTIME"], !envPath.isEmpty {
-            candidates.append((URL(fileURLWithPath: envPath, isDirectory: true), "环境变量 VAL_WINE_RUNTIME"))
-        }
+        if paths.isDemoSession {
+            // Demo recording mode strictly resolves only the isolated demo runtime so onboarding starts cleanly from 0
+            candidates.append((paths.managedRuntimeURL, "演示模式云端运行时"))
+        } else {
+            // 1. Explicit developer/user environment override
+            if let envPath = ProcessInfo.processInfo.environment["VAL_WINE_RUNTIME"], !envPath.isEmpty {
+                candidates.append((URL(fileURLWithPath: envPath, isDirectory: true), "环境变量 VAL_WINE_RUNTIME"))
+            }
 
-        // 2. Persisted custom runtime path
-        if let customPath, !customPath.isEmpty {
-            candidates.append((URL(fileURLWithPath: customPath, isDirectory: true), "自定义运行时"))
-        }
+            // 2. Persisted custom runtime path
+            if let customPath, !customPath.isEmpty {
+                candidates.append((URL(fileURLWithPath: customPath, isDirectory: true), "自定义运行时"))
+            }
 
-        // 3. Managed cloud-updated runtime in ~/Library/Application Support/Val-Wine/runtime (primary)
-        candidates.append((paths.managedRuntimeURL, "云端托管运行时"))
+            // 3. Managed cloud-updated runtime in ~/Library/Application Support/Val-Wine/runtime (primary)
+            candidates.append((paths.managedRuntimeURL, "云端托管运行时"))
 
-        // 4. Optional offline embedded runtime inside Val-Wine.app/Contents/Resources/runtime
-        if let resourceURL = Bundle.main.resourceURL {
-            candidates.append((resourceURL.appendingPathComponent("runtime", isDirectory: true), "内置运行时"))
+            // 4. Optional offline embedded runtime inside Val-Wine.app/Contents/Resources/runtime
+            if let resourceURL = Bundle.main.resourceURL {
+                candidates.append((resourceURL.appendingPathComponent("runtime", isDirectory: true), "内置运行时"))
+            }
         }
 
         let fm = FileManager.default

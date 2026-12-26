@@ -177,6 +177,58 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
+
+                    // Section 4: Tutorial Recording Demo Mode (Isolated Val-Wine-Demo Sandbox)
+                    sectionCard(title: "教程录制 · 演示模式", icon: "video.fill") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if manager.isRunningInDemoSession {
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(Color(hex: 0xF59E0B))
+                                        .frame(width: 7, height: 7)
+                                    Text("当前正处于演示模式会话（独立临时目录 Val-Wine-Demo，原有容器与游戏完好保留）")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Color(hex: 0xFDE68A))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(hex: 0xF59E0B).opacity(0.14))
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                            }
+
+                            settingToggleRow(
+                                title: "下次启动从 0 开始演示安装",
+                                subtitle: "开启后下次打开自动清空独立临时目录 Val-Wine-Demo，从下载云端运行时起完整重走一遍流程（绝不删原容器和游戏）",
+                                isOn: Binding(
+                                    get: { manager.demoModeNextLaunchArmed },
+                                    set: { manager.setDemoModeNextLaunch($0) }
+                                )
+                            )
+
+                            HStack(spacing: 8) {
+                                if manager.isRunningInDemoSession {
+                                    actionButton(title: "清空并从 0 重新录制", icon: "arrow.counterclockwise", accent: true) {
+                                        manager.restartIntoFreshDemoMode()
+                                    }
+                                    actionButton(title: "退出演示并恢复原容器", icon: "arrow.uturn.backward", accent: false) {
+                                        manager.exitDemoModeAndRestoreNormalContainer()
+                                    }
+                                } else {
+                                    actionButton(title: "立即重启进入演示模式", icon: "play.circle.fill", accent: true) {
+                                        manager.restartIntoFreshDemoMode()
+                                    }
+                                    if manager.hasDemoCacheOnDisk {
+                                        actionButton(title: "清理演示临时缓存", icon: "trash", accent: false) {
+                                            manager.clearDemoCacheDirectory()
+                                        }
+                                    }
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
                 }
                 .padding(.trailing, 2)
             }
