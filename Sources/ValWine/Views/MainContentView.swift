@@ -39,7 +39,7 @@ struct MainContentView: View {
         .animation(.easeInOut(duration: 0.28), value: manager.phase.isOnboardingVisible)
         .sheet(isPresented: $manager.showUpdateSheet) {
             RuntimeUpdateSheetView(manager: manager)
-                .interactiveDismissDisabled(manager.isUpdatingRuntime || manager.isForceUpdateRequired)
+                .interactiveDismissDisabled(manager.isUpdatingRuntime || manager.isUpdatingLauncher || manager.isForceUpdateRequired)
         }
         .onAppear {
             withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
@@ -145,29 +145,29 @@ struct MainContentView: View {
                         }
                     }) {
                         HStack(spacing: 6) {
-                            if manager.isCheckingUpdate || manager.isUpdatingRuntime {
+                            if manager.isCheckingUpdate || manager.isUpdatingRuntime || manager.isUpdatingLauncher {
                                 ProgressView()
                                     .controlSize(.mini)
                                     .tint(.white)
                             } else {
                                 Circle()
-                                    .fill(manager.hasRuntimeUpdate ? Color.valRed : Color(hex: 0x34D399))
+                                    .fill(manager.hasAnyUpdate ? Color.valRed : Color(hex: 0x34D399))
                                     .frame(width: 7, height: 7)
-                                    .shadow(color: (manager.hasRuntimeUpdate ? Color.valRed : Color(hex: 0x34D399)).opacity(0.8), radius: 4)
+                                    .shadow(color: (manager.hasAnyUpdate ? Color.valRed : Color(hex: 0x34D399)).opacity(0.8), radius: 4)
                             }
 
                             Text(runtimeBadgeLabel)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .tracking(0.4)
                         }
-                        .foregroundStyle(manager.hasRuntimeUpdate ? Color(hex: 0xFFB4BC) : .white.opacity(0.82))
+                        .foregroundStyle(manager.hasAnyUpdate ? Color(hex: 0xFFB4BC) : .white.opacity(0.82))
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
-                        .background(manager.hasRuntimeUpdate ? Color.valRed.opacity(0.20) : Color.black.opacity(0.38))
+                        .background(manager.hasAnyUpdate ? Color.valRed.opacity(0.20) : Color.black.opacity(0.38))
                         .overlay(
                             Capsule()
                                 .stroke(
-                                    manager.hasRuntimeUpdate ? Color.valRed.opacity(0.75) : Color.white.opacity(0.16),
+                                    manager.hasAnyUpdate ? Color.valRed.opacity(0.75) : Color.white.opacity(0.16),
                                     lineWidth: 1
                                 )
                         )
@@ -376,11 +376,17 @@ struct MainContentView: View {
     }
 
     private var runtimeBadgeLabel: String {
+        if manager.isUpdatingLauncher {
+            return "更新启动器 \(Int(manager.launcherUpdateProgress * 100))%"
+        }
         if manager.isUpdatingRuntime, let p = manager.updateProgress {
             return "更新中 \(Int(p.fraction * 100))%"
         }
         if manager.isCheckingUpdate {
             return "检查更新..."
+        }
+        if let launcher = manager.latestManifest?.launcherLatest, manager.hasLauncherUpdate {
+            return manager.isLauncherForceUpdateRequired ? "必须更新启动器 v\(launcher.version)" : "启动器可更新 v\(launcher.version)"
         }
         if let latest = manager.latestManifest, manager.hasRuntimeUpdate {
             return manager.isForceUpdateRequired ? "必须更新 v\(latest.version)" : "可更新 v\(latest.version)"

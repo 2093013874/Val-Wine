@@ -12,13 +12,17 @@ final class WineContainerManager: ObservableObject {
     @Published var runtimeInfo: WineRuntimeInfo? = nil
     @Published var needsManualLauncherPick: Bool = false
 
-    // MARK: - Cloud Runtime Updater State
+    // MARK: - Cloud Runtime & Launcher Updater State
     @Published var localRuntimeVersion: String? = nil
     @Published var latestManifest: RuntimeManifest? = nil
     @Published var isCheckingUpdate: Bool = false
     @Published var isUpdatingRuntime: Bool = false
     @Published var updateProgress: RuntimeUpdateProgress? = nil
     @Published var updateErrorMessage: String? = nil
+    @Published var isUpdatingLauncher: Bool = false
+    @Published var launcherUpdateProgress: Double = 0
+    @Published var launcherUpdateStatus: String? = nil
+    @Published var launcherUpdateError: String? = nil
     @Published var showUpdateSheet: Bool = false
 
     let paths = ContainerPaths()
@@ -31,6 +35,7 @@ final class WineContainerManager: ObservableObject {
     private var monitorTask: Task<Void, Never>?
     private var installTask: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
+    private var launcherUpdateTask: Task<Void, Never>?
     private var installerProcess: Process?
     private var manualInstallFinished: Bool = false
 
@@ -45,6 +50,20 @@ final class WineContainerManager: ObservableObject {
         }
     }
 
+    var currentLauncherVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+    }
+
+    var hasLauncherUpdate: Bool {
+        guard let latest = latestManifest?.launcherLatest, !latest.version.isEmpty else { return false }
+        return VersionComparator.isOlder(currentLauncherVersion, than: latest.version)
+    }
+
+    var isLauncherForceUpdateRequired: Bool {
+        guard let minVer = latestManifest?.launcherLatest?.minRequiredVersion, !minVer.isEmpty else { return false }
+        return VersionComparator.isOlder(currentLauncherVersion, than: minVer)
+    }
+
     var hasRuntimeUpdate: Bool {
         guard let latest = latestManifest else { return false }
         if !RuntimeUpdater.hasUsableManagedRuntime(paths: paths) {
@@ -54,9 +73,14 @@ final class WineContainerManager: ObservableObject {
     }
 
     var isForceUpdateRequired: Bool {
+        if isLauncherForceUpdateRequired { return true }
         guard let minVer = latestManifest?.minRequiredVersion, !minVer.isEmpty else { return false }
         if runtimeInfo == nil { return true }
         return VersionComparator.isOlder(localRuntimeVersion, than: minVer)
+    }
+
+    var hasAnyUpdate: Bool {
+        hasLauncherUpdate || hasRuntimeUpdate
     }
 
     // MARK: - Formatted Timer
@@ -902,7 +926,12 @@ final class WineContainerManager: ObservableObject {
             runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
 
             if isForceUpdateRequired {
-                statusBannerMessage = "发现必须升级的运行时 v\(manifest.version)"
+                statusBannerMessage = isLauncherForceUpdateRequired
+                    ? "发现必须升级的新版启动器 v\(manifest.launcherLatest?.version ?? "")"
+                    : "发现必须升级的运行时 v\(manifest.version)"
+                showUpdateSheet = true
+            } else if hasLauncherUpdate {
+                statusBannerMessage = "发现新版启动器 v\(manifest.launcherLatest?.version ?? "")"
                 showUpdateSheet = true
             } else if hasRuntimeUpdate {
                 statusBannerMessage = "发现云端新版运行时 v\(manifest.version)"
@@ -913,7 +942,7 @@ final class WineContainerManager: ObservableObject {
                     showUpdateSheet = true
                 }
             } else if !silent {
-                statusBannerMessage = "当前运行时已是最新版本（v\(manifest.version)）"
+                statusBannerMessage = "启动器与运行时均已是最新版本（v\(manifest.version)）"
                 showUpdateSheet = true
             }
         } catch {
@@ -1005,6 +1034,60 @@ final class WineContainerManager: ObservableObject {
         updateTask = nil
         isUpdatingRuntime = false
         updateProgress = nil
+    }
+
+    func startLauncherSelfUpdate() {
+        guard !isUpdatingLauncher, !isUpdatingRuntime else { return }
+        guard !phase.isRunningOrTransitioning else {
+            launcherUpdateError = "请先关闭正在运行的游戏或官方启动器，再更新启动器本体。"
+            return
+        }
+        guard let info = latestManifest?.launcherLatest else {
+            launcherUpdateError = "未获取到新版启动器信息，请先点击「重新检查」。"
+            return
+        }
+
+        launcherUpdateError = nil
+        launcherUpdateProgress = 0.02
+        launcherUpdateStatus = "准备下载启动器 v\(info.version)..."
+        isUpdatingLauncher = true
+
+        launcherUpdateTask?.cancel()
+        launcherUpdateTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stagedApp = try await self.runtimeUpdater.downloadAndStageLauncherUpdate(
+                    info: info,
+                    paths: self.paths,
+                    baseURLString: self.state.runtimeUpdateBaseURL
+                ) { [weak self] frac, status in
+                    Task { @MainActor [weak self] in
+                        self?.launcherUpdateProgress = frac
+                        self?.launcherUpdateStatus = status
+                    }
+                }
+
+                let targetApp = Bundle.main.bundleURL.standardizedFileURL
+                try RuntimeUpdater.scheduleAtomicSelfReplaceAndRelaunch(stagedApp: stagedApp, targetApp: targetApp)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                NSApp.terminate(nil)
+            } catch RuntimeUpdaterError.cancelled {
+                self.isUpdatingLauncher = false
+                self.launcherUpdateStatus = nil
+                self.launcherUpdateError = "已取消启动器更新"
+            } catch {
+                self.isUpdatingLauncher = false
+                self.launcherUpdateStatus = nil
+                self.launcherUpdateError = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelLauncherUpdate() {
+        launcherUpdateTask?.cancel()
+        launcherUpdateTask = nil
+        isUpdatingLauncher = false
+        launcherUpdateStatus = nil
     }
 
     /// Sync updated runtime DLLs/EXEs/drivers into an existing prefix & import public root cert (never touches games/)

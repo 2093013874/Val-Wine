@@ -16,7 +16,7 @@ struct RuntimeUpdateSheetView: View {
     }
 
     private var canDismiss: Bool {
-        !manager.isUpdatingRuntime && !manager.isForceUpdateRequired
+        !manager.isUpdatingRuntime && !manager.isUpdatingLauncher && !manager.isForceUpdateRequired
     }
 
     var body: some View {
@@ -207,31 +207,106 @@ struct RuntimeUpdateSheetView: View {
                 .padding(.bottom, 12)
             }
 
-            // Optional launcher app release notice
-            if let launcherLatest = manifest?.launcherLatest,
-               let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-               VersionComparator.isOlder(appVersion, than: launcherLatest.version),
-               let url = URL(string: launcherLatest.releaseURL) {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color(hex: 0xFBBF24))
-                    Text("启动器本体也有新版 v\(launcherLatest.version) 可在 GitHub Releases 获取")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Color(hex: 0xFDE68A))
-                    Spacer()
-                    Button("前往下载 ↗") {
-                        NSWorkspace.shared.open(url)
+            // Dedicated Launcher Self-Update Card when a newer Val-Wine.app is published
+            if let launcherLatest = manifest?.launcherLatest, manager.hasLauncherUpdate {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(Color(hex: 0xFBBF24))
+                        Text("启动器本体有新版：v\(manager.currentLauncherVersion) → v\(launcherLatest.version)")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(Color(hex: 0xFEF3C7))
+                        Spacer()
+                        if let sz = launcherLatest.size, sz > 0 {
+                            Text(RuntimeUpdater.formatBytes(sz))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.6))
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
+
+                    if let note = launcherLatest.changelog, !note.isEmpty {
+                        Text(note)
+                            .font(.system(size: 11.5))
+                            .lineSpacing(3)
+                            .foregroundStyle(.white.opacity(0.78))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if manager.isUpdatingLauncher {
+                        VStack(alignment: .leading, spacing: 5) {
+                            GeometryReader { proxy in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.white.opacity(0.14))
+                                    Capsule()
+                                        .fill(Color(hex: 0xF59E0B))
+                                        .frame(width: max(8, proxy.size.width * min(1.0, max(0.0, manager.launcherUpdateProgress))))
+                                        .animation(.easeInOut(duration: 0.2), value: manager.launcherUpdateProgress)
+                                }
+                            }
+                            .frame(height: 6)
+
+                            HStack {
+                                Text(manager.launcherUpdateStatus ?? "正在更新启动器...")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("取消") {
+                                    manager.cancelLauncherUpdate()
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.8))
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            if let arch = launcherLatest.archiveURL, !arch.isEmpty {
+                                Button(action: { manager.startLauncherSelfUpdate() }) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(manager.phase.isRunningOrTransitioning ? "请先关闭游戏" : "一键更新并重启启动器")
+                                            .font(.system(size: 12, weight: .bold))
+                                    }
+                                    .foregroundStyle(Color(hex: 0x0B1119))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Color(hex: 0xFBBF24))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(manager.isUpdatingRuntime || manager.phase.isRunningOrTransitioning)
+                            }
+
+                            if let url = URL(string: launcherLatest.releaseURL) {
+                                Button("GitHub Releases ↗") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.78))
+                            }
+                        }
+                    }
+
+                    if let err = manager.launcherUpdateError {
+                        Text(err)
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(hex: 0xFF9AA2))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color(hex: 0xF59E0B).opacity(0.14))
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(hex: 0xF59E0B).opacity(0.13))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color(hex: 0xF59E0B).opacity(0.45), lineWidth: 1)
+                )
                 .clipShape(RoundedRectangle(cornerRadius: 6))
-                .padding(.bottom, 12)
+                .padding(.bottom, 14)
             }
 
             // Action footer
@@ -256,7 +331,7 @@ struct RuntimeUpdateSheetView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
                 .buttonStyle(.plain)
-                .disabled(manager.isCheckingUpdate || manager.isUpdatingRuntime)
+                .disabled(manager.isCheckingUpdate || manager.isUpdatingRuntime || manager.isUpdatingLauncher)
 
                 Spacer()
 
@@ -296,7 +371,7 @@ struct RuntimeUpdateSheetView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 5))
                         }
                         .buttonStyle(.plain)
-                        .disabled(manager.isCheckingUpdate || manager.phase.isRunningOrTransitioning)
+                        .disabled(manager.isCheckingUpdate || manager.isUpdatingLauncher || manager.phase.isRunningOrTransitioning)
                     }
                 }
             }

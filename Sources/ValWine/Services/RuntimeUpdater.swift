@@ -18,6 +18,11 @@ struct RuntimeManifest: Codable, Equatable {
     struct LauncherLatestInfo: Codable, Equatable {
         let version: String
         let releaseURL: String
+        let archiveURL: String?
+        let sha256: String?
+        let size: Int64?
+        let changelog: String?
+        let minRequiredVersion: String?
     }
 
     let schemaVersion: Int
@@ -74,6 +79,7 @@ enum RuntimeUpdaterError: LocalizedError {
     case unsafePath(String)
     case extractionFailed(String)
     case verificationFailed(String)
+    case unsupportedInstallLocation(String)
     case cancelled
 
     var errorDescription: String? {
@@ -89,9 +95,11 @@ enum RuntimeUpdaterError: LocalizedError {
         case let .unsafePath(path):
             return "检测到不安全的相对路径，已拒绝写入：\(path)"
         case let .extractionFailed(msg):
-            return "解压运行时失败：\(msg)"
+            return "解压失败：\(msg)"
         case let .verificationFailed(msg):
-            return "运行时自检失败：\(msg)"
+            return "完整性与签名自检失败：\(msg)"
+        case let .unsupportedInstallLocation(msg):
+            return msg
         case .cancelled:
             return "已取消更新"
         }
@@ -611,6 +619,175 @@ final class RuntimeUpdater: @unchecked Sendable {
             title: "运行时 v\(manifest.version) 解压就绪",
             detail: "准备同步容器系统库..."
         ))
+    }
+
+    // MARK: - Launcher App Self-Update (Download ZIP -> SHA-256 -> ditto -> codesign verify -> Atomic Swap & Relaunch)
+
+    func downloadAndStageLauncherUpdate(
+        info: RuntimeManifest.LauncherLatestInfo,
+        paths: ContainerPaths,
+        baseURLString: String? = nil,
+        onProgress: @escaping @Sendable (Double, String) -> Void
+    ) async throws -> URL {
+        let currentAppURL = Bundle.main.bundleURL.standardizedFileURL
+        guard currentAppURL.pathExtension.lowercased() == "app" else {
+            throw RuntimeUpdaterError.unsupportedInstallLocation("当前不是从 .app 应用包运行，请从 GitHub Releases 手动下载新版 Val-Wine.app。")
+        }
+        if currentAppURL.path.hasPrefix("/Volumes/") {
+            throw RuntimeUpdaterError.unsupportedInstallLocation("当前正从 DMG 镜像直接运行，请先将 Val-Wine.app 拖入「应用程序」文件夹后再执行自动更新。")
+        }
+        let parentDir = currentAppURL.deletingLastPathComponent()
+        guard FileManager.default.isWritableFile(atPath: parentDir.path) else {
+            throw RuntimeUpdaterError.unsupportedInstallLocation("没有写入权限替换 \(currentAppURL.path)，请手动下载新版覆盖安装。")
+        }
+
+        guard let rawArchive = info.archiveURL, !rawArchive.isEmpty else {
+            throw RuntimeUpdaterError.invalidManifest("云端清单未提供启动器直链，请点击右侧链接前往 GitHub Releases 下载。")
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: paths.downloadsCacheURL, withIntermediateDirectories: true)
+
+        let base = Self.normalizedBaseURL(baseURLString)
+        let archiveURL = try Self.resolveURL(rawArchive, baseURL: base)
+        let localZip = paths.downloadsCacheURL.appendingPathComponent("Val-Wine-launcher-\(info.version).zip")
+        try? fm.removeItem(at: localZip)
+        defer { try? fm.removeItem(at: localZip) }
+
+        let expectedSize = info.size ?? 0
+        onProgress(0.05, "正在下载启动器 v\(info.version)...")
+        let startTime = Date()
+        try await downloadFile(from: archiveURL, to: localZip) { written, total in
+            let denom = total > 0 ? total : max(1, expectedSize)
+            let ratio = min(1.0, Double(written) / Double(denom))
+            let elapsed = max(0.2, Date().timeIntervalSince(startTime))
+            let speed = Double(written) / elapsed
+            onProgress(0.05 + 0.65 * ratio, "\(Self.formatBytes(written)) / \(Self.formatBytes(denom)) · \(Self.formatBytes(Int64(speed)))/s")
+        }
+
+        onProgress(0.75, "正在校验启动器压缩包 SHA-256...")
+        if let expectedHash = info.sha256, !expectedHash.isEmpty {
+            let actualHash = try Self.sha256Hex(ofFileAt: localZip)
+            guard actualHash.lowercased() == expectedHash.lowercased() else {
+                throw RuntimeUpdaterError.checksumMismatch(file: localZip.lastPathComponent, expected: expectedHash, actual: actualHash)
+            }
+        }
+
+        onProgress(0.82, "正在解压新版 Val-Wine.app（保留完整代码签名）...")
+        let stagingDir = paths.downloadsCacheURL.appendingPathComponent("launcher-stage-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        let dittoProc = Process()
+        dittoProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        dittoProc.arguments = ["-x", "-k", localZip.path, stagingDir.path]
+        let errPipe = Pipe()
+        dittoProc.standardOutput = FileHandle.nullDevice
+        dittoProc.standardError = errPipe
+        try dittoProc.run()
+        dittoProc.waitUntilExit()
+        guard dittoProc.terminationStatus == 0 else {
+            try? fm.removeItem(at: stagingDir)
+            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "ditto 解压失败"
+            throw RuntimeUpdaterError.extractionFailed(msg.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        guard let stagedApp = Self.findAppBundle(in: stagingDir),
+              fm.isExecutableFile(atPath: stagedApp.appendingPathComponent("Contents/MacOS/Val-Wine").path) else {
+            try? fm.removeItem(at: stagingDir)
+            throw RuntimeUpdaterError.verificationFailed("压缩包内未找到有效的 Val-Wine.app")
+        }
+
+        // Remove any quarantine attribute before verifying signature
+        let xattrProc = Process()
+        xattrProc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        xattrProc.arguments = ["-dr", "com.apple.quarantine", stagedApp.path]
+        xattrProc.standardOutput = FileHandle.nullDevice
+        xattrProc.standardError = FileHandle.nullDevice
+        try? xattrProc.run()
+        xattrProc.waitUntilExit()
+
+        onProgress(0.92, "正在校验新版应用代码签名...")
+        let verifyProc = Process()
+        verifyProc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        verifyProc.arguments = ["--verify", "--deep", "--strict", stagedApp.path]
+        let verifyErr = Pipe()
+        verifyProc.standardOutput = FileHandle.nullDevice
+        verifyProc.standardError = verifyErr
+        try verifyProc.run()
+        verifyProc.waitUntilExit()
+        guard verifyProc.terminationStatus == 0 else {
+            try? fm.removeItem(at: stagingDir)
+            let msg = String(data: verifyErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "codesign 校验未通过"
+            throw RuntimeUpdaterError.verificationFailed(msg.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        onProgress(1.0, "校验通过，正在原子替换并重启 Val-Wine v\(info.version)...")
+        return stagedApp
+    }
+
+    static func scheduleAtomicSelfReplaceAndRelaunch(stagedApp: URL, targetApp: URL) throws {
+        let stagingParent = stagedApp.deletingLastPathComponent()
+        let helperScript = FileManager.default.temporaryDirectory
+            .appendingPathComponent("valwine-selfupdate-\(UUID().uuidString).sh")
+        let pid = ProcessInfo.processInfo.processIdentifier
+
+        func shQuote(_ s: String) -> String {
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+
+        let script = """
+        #!/bin/bash
+        set -euo pipefail
+        OLD_PID=\(pid)
+        TARGET=\(shQuote(targetApp.path))
+        STAGED=\(shQuote(stagedApp.path))
+        STAGE_DIR=\(shQuote(stagingParent.path))
+        BACKUP="${TARGET}.old-\(UUID().uuidString)"
+
+        for _ in $(seq 1 150); do
+            if ! kill -0 "$OLD_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
+
+        if [ -e "$TARGET" ]; then
+            mv "$TARGET" "$BACKUP"
+        fi
+        if mv "$STAGED" "$TARGET"; then
+            rm -rf "$BACKUP" "$STAGE_DIR"
+            /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+            /usr/bin/open -n "$TARGET"
+        else
+            if [ -e "$BACKUP" ] && [ ! -e "$TARGET" ]; then
+                mv "$BACKUP" "$TARGET" || true
+            fi
+            rm -rf "$STAGE_DIR"
+        fi
+        rm -f "$0"
+        """
+
+        try script.write(to: helperScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperScript.path)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [helperScript.path]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+    }
+
+    private static func findAppBundle(in dir: URL) -> URL? {
+        let direct = dir.appendingPathComponent("Val-Wine.app")
+        if FileManager.default.fileExists(atPath: direct.path) {
+            return direct
+        }
+        guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return nil
+        }
+        return items.first(where: { $0.pathExtension.lowercased() == "app" })
     }
 
     // MARK: - Verification & Metadata
