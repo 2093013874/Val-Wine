@@ -110,8 +110,14 @@ else
 fi
 
 echo "==> [4/4] 执行 Ad-Hoc 签名与校验..."
-codesign --force --sign - "$OUTPUT_APP/Contents/MacOS/Val-Wine"
-codesign --force --sign - "$OUTPUT_APP"
+ENTITLEMENTS_FILE="$SCRIPT_DIR/Resources/Val-Wine.entitlements"
+if [[ -f "$ENTITLEMENTS_FILE" ]]; then
+    codesign --force --entitlements "$ENTITLEMENTS_FILE" --sign - "$OUTPUT_APP/Contents/MacOS/Val-Wine"
+    codesign --force --entitlements "$ENTITLEMENTS_FILE" --sign - "$OUTPUT_APP"
+else
+    codesign --force --sign - "$OUTPUT_APP/Contents/MacOS/Val-Wine"
+    codesign --force --sign - "$OUTPUT_APP"
+fi
 codesign -v "$OUTPUT_APP"
 
 echo ""

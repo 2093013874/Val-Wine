@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 import UniformTypeIdentifiers
@@ -238,7 +239,7 @@ final class WineContainerManager: ObservableObject {
 
         env["WINEPREFIX"] = paths.prefixURL.path
         env["WINEDEBUG"] = state.developerMode
-            ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,trace+ntoskrnl,trace+service,-unwind,-virtual"
+            ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,err+mmdevapi,warn+mmdevapi,err+coreaudio,warn+coreaudio,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,trace+ntoskrnl,trace+service,-unwind,-virtual"
             : "-all"
         env["WINEDLLOVERRIDES"] = "winegstreamer,msmpeg2vdec,nvngx="
         env["CROSS86_CONFIG"] = "C:\\windows\\cross86-config.json"
@@ -1239,6 +1240,9 @@ final class WineContainerManager: ObservableObject {
                 }.value
                 guard !Task.isCancelled, phase == .launching else { return }
 
+                // Ensure macOS TCC Microphone permission prompt is triggered under Val-Wine.app so game voice capture works
+                await ensureMicrophonePermission()
+
                 // Pre-launch hygiene strictly inside our independent prefix
                 performPreLaunchHygiene()
 
@@ -1430,6 +1434,18 @@ final class WineContainerManager: ObservableObject {
         sh.standardError = FileHandle.nullDevice
         try? sh.run()
         sh.waitUntilExit()
+    }
+
+    /// Prompt macOS Microphone permission once when status is notDetermined so child Wine audio capture inherits TCC grant
+    private func ensureMicrophonePermission() async {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .notDetermined {
+            _ = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                AVCaptureDevice.requestAccess(for: .audio) { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+        }
     }
 
     /// Clean stale Electron singleton locks inside the independent prefix only (prevents ACLOS error 183 bounce)
