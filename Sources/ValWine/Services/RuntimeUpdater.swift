@@ -25,6 +25,12 @@ struct RuntimeManifest: Codable, Equatable {
         let minRequiredVersion: String?
     }
 
+    struct AnnouncementInfo: Codable, Equatable {
+        let title: String
+        let date: String?
+        let content: String
+    }
+
     let schemaVersion: Int
     let version: String
     let minRequiredVersion: String?
@@ -35,6 +41,7 @@ struct RuntimeManifest: Codable, Equatable {
     let hotUpdateMaxFiles: Int?
     let hotUpdateMaxBytes: Int64?
     let launcherLatest: LauncherLatestInfo?
+    let announcement: AnnouncementInfo?
 }
 
 struct RuntimeFilesManifest: Codable, Equatable {

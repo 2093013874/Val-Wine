@@ -41,6 +41,9 @@ struct MainContentView: View {
             RuntimeUpdateSheetView(manager: manager)
                 .interactiveDismissDisabled(manager.isUpdatingRuntime || manager.isUpdatingLauncher || manager.isForceUpdateRequired)
         }
+        .sheet(isPresented: $manager.showSettingsSheet) {
+            SettingsSheetView(manager: manager)
+        }
         .onAppear {
             withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
                 pulseDot = true
@@ -132,9 +135,39 @@ struct MainContentView: View {
                 .padding(.bottom, 30)
             }
 
-            // Top-right update & developer mode toggle bar (topmost layer for hit-testing)
+            // Left-edge collapsible announcement dock (Style C glass card)
+            leftAnnouncementDock
+
+            // Top bar: Top-left Settings pill (clear of macOS traffic lights) + Top-right Version & Developer pills
             VStack {
                 HStack(spacing: 8) {
+                    Button(action: {
+                        manager.refreshMacOSPermissionStates()
+                        manager.showSettingsSheet = true
+                    }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "gearshape.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("设置")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .tracking(0.5)
+                        }
+                        .foregroundStyle(.white.opacity(0.84))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.38))
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开容器设置与 macOS 权限重新授权")
+                    .onHover { hovering in
+                        if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                    }
+
                     Spacer()
 
                     Button(action: {
@@ -236,12 +269,170 @@ struct MainContentView: View {
                     }
                 }
                 .padding(.top, 18)
+                .padding(.leading, 84)
                 .padding(.trailing, 24)
                 .animation(.easeInOut(duration: 0.2), value: manager.state.developerMode)
 
                 Spacer()
             }
         }
+    }
+
+    // MARK: - Left-Edge Collapsible Announcement Dock
+
+    private var leftAnnouncementDock: some View {
+        let ann = manager.activeAnnouncement
+        let collapsed = manager.state.isAnnouncementCollapsed
+
+        return VStack {
+            Spacer().frame(height: 82)
+
+            HStack(alignment: .center, spacing: 0) {
+                if collapsed {
+                    // Compact flush-left expand handle with small right arrow
+                    Button(action: {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            manager.toggleAnnouncementCollapsed()
+                        }
+                    }) {
+                        HStack(spacing: 4) {
+                            Rectangle()
+                                .fill(Color.valRed)
+                                .frame(width: 3, height: 42)
+
+                            VStack(spacing: 4) {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(Color.valRed)
+                                Text("公\n告")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .lineSpacing(1)
+                                    .foregroundStyle(.white.opacity(0.85))
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 10)
+                        }
+                        .background(
+                            ZStack {
+                                Color(hex: 0x0B1119, alpha: 0.84)
+                                Rectangle().fill(.ultraThinMaterial).opacity(0.30)
+                            }
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                        )
+                        .clipShape(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: 0,
+                                bottomLeadingRadius: 0,
+                                bottomTrailingRadius: 8,
+                                topTrailingRadius: 8
+                            )
+                        )
+                        .shadow(color: .black.opacity(0.35), radius: 12, x: 2, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("展开公告栏")
+                    .onHover { hovering in
+                        if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                    }
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+                } else {
+                    // Expanded flush-left Style C announcement card + collapse arrow button
+                    HStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "megaphone.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .foregroundStyle(Color.valRed)
+
+                                Text(ann.title)
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 4)
+
+                                if let date = ann.date, !date.isEmpty {
+                                    Text(date)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.white.opacity(0.48))
+                                }
+                            }
+
+                            Divider().overlay(Color.white.opacity(0.10))
+
+                            ScrollView {
+                                Text(ann.content)
+                                    .font(.system(size: 11.5))
+                                    .lineSpacing(4)
+                                    .foregroundStyle(.white.opacity(0.76))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(maxHeight: 158)
+                        }
+                        .padding(.leading, 16)
+                        .padding(.trailing, 12)
+                        .padding(.vertical, 13)
+                        .frame(width: 266)
+                        .background(
+                            ZStack {
+                                Color(hex: 0x0B1119, alpha: 0.84)
+                                Rectangle().fill(.ultraThinMaterial).opacity(0.32)
+                            }
+                        )
+                        .overlay(
+                            Rectangle()
+                                .stroke(Color.white.opacity(0.11), lineWidth: 1)
+                        )
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(Color.valRed)
+                                .frame(width: 3)
+                        }
+
+                        // Small collapse arrow handle attached to right edge of card
+                        Button(action: {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                manager.toggleAnnouncementCollapsed()
+                            }
+                        }) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.82))
+                                .frame(width: 22, height: 52)
+                                .background(Color(hex: 0x0B1119, alpha: 0.88))
+                                .overlay(
+                                    Rectangle()
+                                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                                )
+                                .clipShape(
+                                    UnevenRoundedRectangle(
+                                        topLeadingRadius: 0,
+                                        bottomLeadingRadius: 0,
+                                        bottomTrailingRadius: 7,
+                                        topTrailingRadius: 7
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("收起公告栏")
+                        .onHover { hovering in
+                            if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.38), radius: 18, x: 4, y: 8)
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+                }
+
+                Spacer()
+            }
+
+            Spacer()
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: collapsed)
     }
 
     private var heroSubtitle: String {
@@ -380,21 +571,21 @@ struct MainContentView: View {
             return "更新启动器 \(Int(manager.launcherUpdateProgress * 100))%"
         }
         if manager.isUpdatingRuntime, let p = manager.updateProgress {
-            return "更新中 \(Int(p.fraction * 100))%"
+            return "更新运行时 \(Int(p.fraction * 100))%"
         }
         if manager.isCheckingUpdate {
             return "检查更新..."
         }
         if let launcher = manager.latestManifest?.launcherLatest, manager.hasLauncherUpdate {
-            return manager.isLauncherForceUpdateRequired ? "必须更新启动器 v\(launcher.version)" : "启动器可更新 v\(launcher.version)"
+            return manager.isLauncherForceUpdateRequired ? "必须更新 v\(launcher.version)" : "启动器可更新 v\(launcher.version)"
         }
         if let latest = manager.latestManifest, manager.hasRuntimeUpdate {
-            return manager.isForceUpdateRequired ? "必须更新 v\(latest.version)" : "可更新 v\(latest.version)"
+            return manager.isForceUpdateRequired ? "必须更新 RT v\(latest.version)" : "运行时可更新 v\(latest.version)"
         }
         if let local = manager.localRuntimeVersion, !local.isEmpty {
-            return "Runtime v\(local)"
+            return "v\(manager.currentLauncherVersion) · RT v\(local)"
         }
-        return "检查更新"
+        return "v\(manager.currentLauncherVersion)"
     }
 
     private var ctaLabel: String {

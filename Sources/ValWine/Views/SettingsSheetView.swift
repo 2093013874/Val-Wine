@@ -1,0 +1,337 @@
+import AppKit
+import SwiftUI
+
+struct SettingsSheetView: View {
+    @ObservedObject var manager: WineContainerManager
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("VAL-WINE · SYSTEM & CONTAINER")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .tracking(1.8)
+                        .foregroundStyle(Color.valRed)
+
+                    Text("设置与系统权限")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.white)
+                }
+
+                Spacer()
+
+                Text("启动器 v\(manager.currentLauncherVersion)\(manager.localRuntimeVersion.map { " · 运行时 v\($0)" } ?? "")")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.60))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(Capsule())
+
+                Button(action: { manager.showSettingsSheet = false }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.68))
+                        .frame(width: 26, height: 26)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.bottom, 16)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Section 1: Container Toggles
+                    sectionCard(title: "容器与显示选项", icon: "slider.horizontal.3") {
+                        VStack(spacing: 10) {
+                            settingToggleRow(
+                                title: "4:3 拉伸模式 (WINE_FORCE_4_3)",
+                                subtitle: "无边框全屏自动拉伸，下次启动游戏生效",
+                                isOn: Binding(
+                                    get: { manager.state.force43Stretch },
+                                    set: { _ in manager.toggleForce43Stretch() }
+                                )
+                            )
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
+                            settingToggleRow(
+                                title: "Metal HUD 性能监控",
+                                subtitle: "在游戏右上角显示帧率与帧耗时监控",
+                                isOn: Binding(
+                                    get: { manager.state.metalHUDEnabled },
+                                    set: { _ in manager.toggleMetalHUD() }
+                                )
+                            )
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
+                            settingToggleRow(
+                                title: "开发者诊断模式",
+                                subtitle: "开启后启动游戏自动抓取详细诊断日志（正常游玩建议关闭）",
+                                isOn: Binding(
+                                    get: { manager.state.developerMode },
+                                    set: { _ in manager.toggleDeveloperMode() }
+                                )
+                            )
+                        }
+                    }
+
+                    // Section 2: macOS Permissions & Re-Authorization
+                    sectionCard(title: "macOS 系统权限与重新授权", icon: "hand.raised.fill") {
+                        VStack(spacing: 10) {
+                            permissionRow(
+                                title: "麦克风权限（游戏内语音）",
+                                detail: "用于队伍与小队语音通话；更新版本后若语音无声可点击重新授权",
+                                status: manager.microphonePermissionState,
+                                onReauthorize: {
+                                    Task { await manager.reauthorizeMicrophonePermission() }
+                                },
+                                onOpenSettings: {
+                                    manager.openSystemMicrophonePrivacySettings()
+                                }
+                            )
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
+                            permissionRow(
+                                title: "输入监控权限（原生高回报率鼠标）",
+                                detail: "用于低延迟原始鼠标输入采集；重新签名后需在系统设置中勾选允许",
+                                status: manager.inputMonitoringPermissionState,
+                                onReauthorize: {
+                                    manager.reauthorizeInputMonitoringPermission()
+                                },
+                                onOpenSettings: {
+                                    manager.openSystemInputMonitoringPrivacySettings()
+                                }
+                            )
+
+                            if let permNote = manager.permissionStatusMessage {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "info.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(Color(hex: 0x38BDF8))
+                                    Text(permNote)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.white.opacity(0.76))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 2)
+                            }
+
+                            HStack(spacing: 8) {
+                                actionButton(title: "刷新权限状态", icon: "arrow.clockwise", accent: false) {
+                                    manager.refreshMacOSPermissionStates()
+                                }
+                                actionButton(title: "全部重置并重新授权", icon: "arrow.triangle.2.circlepath", accent: true) {
+                                    Task { await manager.reauthorizeAllPermissions() }
+                                }
+                                Spacer()
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+
+                    // Section 3: Container Directories & Maintenance
+                    sectionCard(title: "容器目录与维护", icon: "shippingbox.fill") {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 8) {
+                                actionButton(title: "打开容器目录", icon: "folder", accent: false) {
+                                    manager.openPrefixDirectory()
+                                }
+                                actionButton(title: "打开配置目录", icon: "gearshape", accent: false) {
+                                    manager.openConfigDirectory()
+                                }
+                                actionButton(title: "打开日志目录", icon: "doc.text", accent: false) {
+                                    manager.openLogsDirectory()
+                                }
+                                Spacer()
+                            }
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
+                            HStack(spacing: 8) {
+                                actionButton(title: "检查云端更新", icon: "icloud.and.arrow.down", accent: false) {
+                                    manager.showSettingsSheet = false
+                                    Task { await manager.checkForRuntimeUpdates(silent: false) }
+                                }
+                                actionButton(title: "指定启动器 .exe...", icon: "doc.badge.gearshape", accent: false) {
+                                    manager.showSettingsSheet = false
+                                    manager.pickExistingLauncherViaPanel()
+                                }
+                                actionButton(title: "重新安装引导", icon: "arrow.counterclockwise", accent: false) {
+                                    manager.showSettingsSheet = false
+                                    manager.rerunOnboarding()
+                                }
+                                Spacer()
+                            }
+
+                            HStack(spacing: 8) {
+                                actionButton(title: "一键强制清理容器残留进程", icon: "xmark.octagon", accent: true) {
+                                    manager.forceCleanContainerProcesses()
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+                .padding(.trailing, 2)
+            }
+            .frame(maxHeight: 420)
+
+            HStack {
+                Text("所有配置保存在 ~/Library/Application Support/Val-Wine/config")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.white.opacity(0.45))
+                Spacer()
+                Button(action: { manager.showSettingsSheet = false }) {
+                    Text("完成")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 7)
+                        .background(Color.valRed)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 14)
+        }
+        .padding(24)
+        .frame(width: 580)
+        .background(Color(hex: 0x0D141F))
+        .overlay(
+            Rectangle()
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(Color.valRed)
+                .frame(width: 3)
+        }
+        .onAppear {
+            manager.refreshMacOSPermissionStates()
+        }
+    }
+
+    private func sectionCard<Content: View>(title: String, icon: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.valRed)
+                Text(title)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.92))
+            }
+
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.04))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.white.opacity(0.09), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func settingToggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.58))
+            }
+            Spacer()
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(Color.valRed)
+        }
+    }
+
+    private func permissionRow(
+        title: String,
+        detail: String,
+        status: MacOSPermissionState,
+        onReauthorize: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+
+                    Text(status.label)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(status.foregroundColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(status.backgroundColor)
+                        .clipShape(Capsule())
+                }
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.58))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Button(action: onReauthorize) {
+                    Text("重新授权")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.valRed.opacity(0.88))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onOpenSettings) {
+                    Text("系统设置 ↗")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func actionButton(title: String, icon: String, accent: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundStyle(accent ? Color(hex: 0xFFB4BC) : .white.opacity(0.84))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(accent ? Color.valRed.opacity(0.18) : Color.white.opacity(0.07))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(accent ? Color.valRed.opacity(0.55) : Color.white.opacity(0.12), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+    }
+}

@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Foundation
+import IOKit.hid
 import UniformTypeIdentifiers
 
 @MainActor
@@ -25,6 +26,12 @@ final class WineContainerManager: ObservableObject {
     @Published var launcherUpdateStatus: String? = nil
     @Published var launcherUpdateError: String? = nil
     @Published var showUpdateSheet: Bool = false
+    @Published var showSettingsSheet: Bool = false
+
+    // MARK: - macOS Permissions State
+    @Published var microphonePermissionState: MacOSPermissionState = .unknown
+    @Published var inputMonitoringPermissionState: MacOSPermissionState = .unknown
+    @Published var permissionStatusMessage: String? = nil
 
     let paths = ContainerPaths()
     private let runtimeUpdater = RuntimeUpdater()
@@ -46,6 +53,7 @@ final class WineContainerManager: ObservableObject {
         self.runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: loaded.customRuntimePath)
         self.localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: paths)?.version ?? loaded.installedRuntimeVersion
         refreshInitialPhase()
+        refreshMacOSPermissionStates()
         Task { [weak self] in
             await self?.checkForRuntimeUpdates(silent: true)
         }
@@ -82,6 +90,26 @@ final class WineContainerManager: ObservableObject {
 
     var hasAnyUpdate: Bool {
         hasLauncherUpdate || hasRuntimeUpdate
+    }
+
+    var activeAnnouncement: RuntimeManifest.AnnouncementInfo {
+        if let cloud = latestManifest?.announcement, !cloud.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return cloud
+        }
+        return RuntimeManifest.AnnouncementInfo(
+            title: "Val-Wine 使用公告",
+            date: "v\(currentLauncherVersion)",
+            content: """
+            • 支持云端运行环境自动下载与文件级热更新，更新全程保留已下载的游戏本体与个人配置。
+            • 点击左上角「设置」可调整 4:3 拉伸、Metal HUD、打开容器目录，或一键重新授权麦克风与输入监控权限。
+            • 更新启动器后如遇语音无声或高回报率鼠标未生效，请前往「设置 -> macOS 系统权限」点击重新授权。
+            """
+        )
+    }
+
+    func toggleAnnouncementCollapsed() {
+        state.isAnnouncementCollapsed.toggle()
+        saveState()
     }
 
     // MARK: - Formatted Timer
@@ -1445,6 +1473,91 @@ final class WineContainerManager: ObservableObject {
                     continuation.resume(returning: granted)
                 }
             }
+        }
+        refreshMacOSPermissionStates()
+    }
+
+    func refreshMacOSPermissionStates() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            microphonePermissionState = .granted
+        case .denied, .restricted:
+            microphonePermissionState = .denied
+        case .notDetermined:
+            microphonePermissionState = .notDetermined
+        @unknown default:
+            microphonePermissionState = .unknown
+        }
+
+        switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
+        case kIOHIDAccessTypeGranted:
+            inputMonitoringPermissionState = .granted
+        case kIOHIDAccessTypeDenied:
+            inputMonitoringPermissionState = .denied
+        default:
+            inputMonitoringPermissionState = .unknown
+        }
+    }
+
+    private func runTCCReset(service: String) {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.valwine.launcher"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        proc.arguments = ["reset", service, bundleID]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    func reauthorizeMicrophonePermission() async {
+        permissionStatusMessage = "正在重置旧麦克风授权记录并重新申请权限..."
+        await Task.detached { [self] in
+            await MainActor.run {
+                self.runTCCReset(service: "Microphone")
+            }
+        }.value
+
+        let granted = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            AVCaptureDevice.requestAccess(for: .audio) { ok in
+                continuation.resume(returning: ok)
+            }
+        }
+        refreshMacOSPermissionStates()
+        if granted {
+            permissionStatusMessage = "麦克风权限已重新授权成功（下次启动游戏即可正常语音）"
+        } else {
+            permissionStatusMessage = "未弹出或未允许授权，已为您跳转系统设置，请手动开启 Val-Wine 麦克风开关"
+            openSystemMicrophonePrivacySettings()
+        }
+    }
+
+    func reauthorizeInputMonitoringPermission() {
+        runTCCReset(service: "ListenEvent")
+        let granted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        refreshMacOSPermissionStates()
+        if granted {
+            permissionStatusMessage = "输入监控权限已授权成功"
+        } else {
+            permissionStatusMessage = "已重置并触发输入监控权限申请，请在打开的系统设置中勾选 Val-Wine 后重启启动器"
+            openSystemInputMonitoringPrivacySettings()
+        }
+    }
+
+    func reauthorizeAllPermissions() async {
+        await reauthorizeMicrophonePermission()
+        reauthorizeInputMonitoringPermission()
+    }
+
+    func openSystemMicrophonePrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func openSystemInputMonitoringPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
         }
     }
 

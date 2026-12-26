@@ -47,6 +47,14 @@ struct ValWineApp: App {
         .commands {
             // Keep window UI clean — all lightweight container ops live in the macOS top menu bar
             CommandMenu("容器") {
+                Button("打开设置与系统权限...") {
+                    manager.refreshMacOSPermissionStates()
+                    manager.showSettingsSheet = true
+                }
+                .keyboardShortcut(",", modifiers: [.command])
+
+                Divider()
+
                 Toggle(
                     "4:3 拉伸模式 (WINE_FORCE_4_3)",
                     isOn: Binding(

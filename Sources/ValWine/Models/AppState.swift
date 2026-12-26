@@ -1,4 +1,39 @@
 import Foundation
+import SwiftUI
+
+enum MacOSPermissionState: Equatable {
+    case granted
+    case denied
+    case notDetermined
+    case unknown
+
+    var label: String {
+        switch self {
+        case .granted: return "已授权"
+        case .denied: return "未开启"
+        case .notDetermined: return "未申请"
+        case .unknown: return "待检测"
+        }
+    }
+
+    var foregroundColor: Color {
+        switch self {
+        case .granted: return Color(hex: 0x34D399)
+        case .denied: return Color(hex: 0xFF8A94)
+        case .notDetermined: return Color(hex: 0xFBBF24)
+        case .unknown: return .white.opacity(0.65)
+        }
+    }
+
+    var backgroundColor: Color {
+        switch self {
+        case .granted: return Color(hex: 0x34D399).opacity(0.16)
+        case .denied: return Color.valRed.opacity(0.18)
+        case .notDetermined: return Color(hex: 0xF59E0B).opacity(0.18)
+        case .unknown: return Color.white.opacity(0.10)
+        }
+    }
+}
 
 /// Persisted state stored at ~/Library/Application Support/Val-Wine/config/state.json
 struct ContainerState: Codable, Equatable {
@@ -14,6 +49,7 @@ struct ContainerState: Codable, Equatable {
     var customRuntimePath: String? = nil
     var installedRuntimeVersion: String? = nil
     var runtimeUpdateBaseURL: String? = nil
+    var isAnnouncementCollapsed: Bool = false
 
     init() {}
 
@@ -30,6 +66,7 @@ struct ContainerState: Codable, Equatable {
         customRuntimePath = try c.decodeIfPresent(String.self, forKey: .customRuntimePath)
         installedRuntimeVersion = try c.decodeIfPresent(String.self, forKey: .installedRuntimeVersion)
         runtimeUpdateBaseURL = try c.decodeIfPresent(String.self, forKey: .runtimeUpdateBaseURL)
+        isAnnouncementCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isAnnouncementCollapsed) ?? false
     }
 }
 
