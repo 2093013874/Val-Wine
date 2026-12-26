@@ -50,6 +50,9 @@ struct ContainerState: Codable, Equatable {
     var installedRuntimeVersion: String? = nil
     var runtimeUpdateBaseURL: String? = nil
     var isAnnouncementCollapsed: Bool = false
+    /// Windows DPI scaling percentage for the official game launcher & installer (100, 125, 150, 175, 200)
+    var launcherUIScalePercent: Int = 150
+    var appliedLauncherUIScalePercent: Int? = nil
 
     init() {}
 
@@ -67,6 +70,9 @@ struct ContainerState: Codable, Equatable {
         installedRuntimeVersion = try c.decodeIfPresent(String.self, forKey: .installedRuntimeVersion)
         runtimeUpdateBaseURL = try c.decodeIfPresent(String.self, forKey: .runtimeUpdateBaseURL)
         isAnnouncementCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isAnnouncementCollapsed) ?? false
+        let decodedScale = try c.decodeIfPresent(Int.self, forKey: .launcherUIScalePercent) ?? 150
+        launcherUIScalePercent = [100, 125, 150, 175, 200].contains(decodedScale) ? decodedScale : 150
+        appliedLauncherUIScalePercent = try c.decodeIfPresent(Int.self, forKey: .appliedLauncherUIScalePercent)
     }
 }
 

@@ -43,9 +43,50 @@ struct SettingsSheetView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    // Section 1: Container Toggles
+                    // Section 1: Container Toggles & Launcher UI DPI Scale
                     sectionCard(title: "容器与显示选项", icon: "slider.horizontal.3") {
                         VStack(spacing: 10) {
+                            // Windows Launcher UI Scale (DPI) selector
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("瓦启动器界面大小（Windows DPI 缩放）")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Text("解决 Retina 高分屏下官方启动器与安装向导过小问题（不影响游戏内渲染分辨率，下次启动生效）")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.white.opacity(0.58))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer()
+                                    Text("\(WineContainerManager.dpiValue(forScalePercent: manager.state.launcherUIScalePercent)) DPI")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(Color(hex: 0xFF8A94))
+                                }
+
+                                HStack(spacing: 6) {
+                                    ForEach(WineContainerManager.supportedLauncherUIScales, id: \.self) { pct in
+                                        let isSelected = manager.state.launcherUIScalePercent == pct
+                                        Button(action: { manager.setLauncherUIScalePercent(pct) }) {
+                                            Text(pct == 150 ? "\(pct)% 推荐" : "\(pct)%")
+                                                .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
+                                                .foregroundStyle(isSelected ? .white : .white.opacity(0.74))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 6)
+                                                .background(isSelected ? Color.valRed : Color.white.opacity(0.06))
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 5)
+                                                        .stroke(isSelected ? Color.valRed : Color.white.opacity(0.12), lineWidth: 1)
+                                                )
+                                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
                             settingToggleRow(
                                 title: "4:3 拉伸模式 (WINE_FORCE_4_3)",
                                 subtitle: "无边框全屏自动拉伸，下次启动游戏生效",

@@ -559,8 +559,13 @@ final class WineContainerManager: ObservableObject {
         // Register TrueType fonts in HKLM\...\Fonts so DirectWrite (Chromium/Electron) never sees 0 fonts!
         // Note: Do NOT put Tahoma or Microsoft Sans Serif in FontSubstitutes (Wine drops SystemLink).
         let linkHex = utf16RegMultiSZ(["\(linkedFontFile),\(linkedFontFace)"])
+        let dpiHex = Self.logPixelsHex(forScalePercent: state.launcherUIScalePercent)
         let regContent = """
         Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Control Panel\\Desktop]\r\n\
+        "LogPixels"=dword:\(dpiHex)\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]\r\n\
+        "LogPixels"=dword:\(dpiHex)\r\n\r\n\
         [HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\r\n\
         "winegstreamer"=""\r\n\
         "msmpeg2vdec"=""\r\n\
@@ -631,6 +636,57 @@ final class WineContainerManager: ObservableObject {
         }
         try proc.run()
         proc.waitUntilExit()
+        state.appliedLauncherUIScalePercent = state.launcherUIScalePercent
+        saveState()
+    }
+
+    static let supportedLauncherUIScales: [Int] = [100, 125, 150, 175, 200]
+
+    static func dpiValue(forScalePercent percent: Int) -> Int {
+        let clamped = max(100, min(200, percent))
+        return Int((96.0 * Double(clamped) / 100.0).rounded())
+    }
+
+    static func logPixelsHex(forScalePercent percent: Int) -> String {
+        String(format: "%08x", dpiValue(forScalePercent: percent))
+    }
+
+    /// Apply Wine LogPixels DPI into container registry only when scale changed (zero overhead on normal launches)
+    private func applyLauncherDPIIfNeeded(runtime: WineRuntimeInfo, env: [String: String], logURL: URL) async throws {
+        guard state.appliedLauncherUIScalePercent != state.launcherUIScalePercent else { return }
+        let dpiHex = Self.logPixelsHex(forScalePercent: state.launcherUIScalePercent)
+        let regContent = """
+        Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Control Panel\\Desktop]\r\n\
+        "LogPixels"=dword:\(dpiHex)\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]\r\n\
+        "LogPixels"=dword:\(dpiHex)\r\n
+        """
+        let tmpReg = paths.configURL.appendingPathComponent("dpi-scale.reg")
+        var utf16Data = Data([0xFF, 0xFE])
+        if let body = regContent.data(using: .utf16LittleEndian) {
+            utf16Data.append(body)
+        }
+        try utf16Data.write(to: tmpReg, options: .atomic)
+
+        var regEnv = env
+        regEnv["WINEDEBUG"] = "-all"
+        try await runProcessAndWait(
+            executable: runtime.wineExecutable,
+            arguments: ["regedit", "/S", tmpReg.path],
+            environment: regEnv,
+            logURL: logURL,
+            workingDirectory: paths.driveCURL
+        )
+        _ = try? await runProcessAndWait(
+            executable: runtime.wineserverExecutable,
+            arguments: ["-w"],
+            environment: regEnv,
+            logURL: logURL,
+            workingDirectory: paths.rootURL
+        )
+        state.appliedLauncherUIScalePercent = state.launcherUIScalePercent
+        saveState()
     }
 
     /// Encode REG_MULTI_SZ hex bytes for Wine regedit import
@@ -1301,6 +1357,10 @@ final class WineContainerManager: ObservableObject {
 
                 let env = buildWineEnvironment(runtime: runtime)
 
+                // Sync Wine LogPixels DPI if user adjusted launcher UI scale in Settings
+                try? await applyLauncherDPIIfNeeded(runtime: runtime, env: env, logURL: logURL)
+                guard !Task.isCancelled, phase == .launching else { return }
+
                 // Sync cross86-config.json before launch
                 let prefixCross86 = paths.driveCURL.appendingPathComponent("windows/cross86-config.json")
                 try? FileManager.default.removeItem(at: prefixCross86)
@@ -1684,6 +1744,14 @@ final class WineContainerManager: ObservableObject {
         statusBannerMessage = state.developerMode
             ? "已开启开发者模式：下次启动自动抓取全量诊断日志（-all,err+all,warn/fixme/trace+ntoskrnl,trace+service）"
             : "已切回正常模式：下次启动恢复 WINEDEBUG=-all 静默运行"
+    }
+
+    func setLauncherUIScalePercent(_ percent: Int) {
+        guard Self.supportedLauncherUIScales.contains(percent) else { return }
+        state.launcherUIScalePercent = percent
+        saveState()
+        let dpi = Self.dpiValue(forScalePercent: percent)
+        statusBannerMessage = "已将瓦启动器 UI 缩放设为 \(percent)%（\(dpi) DPI，下次启动生效）"
     }
 
     func openPrefixDirectory() {
