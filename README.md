@@ -64,6 +64,18 @@ open ./Val-Wine.app
 
 ---
 
+## 致谢与开源许可
+
+感谢以下优秀开源项目的长期贡献与支持（各组件均遵循其原有开源许可协议）：
+
+- **[Wine](https://www.winehq.org/)**（LGPL-2.1-or-later）
+- **[DXMT](https://github.com/3Shain/dxmt)**（LGPL-2.1-or-later）
+- **[cross86](https://github.com/asLody/cross86)**（MIT / Apache-2.0）
+- **[Endfield_FineWine](https://github.com/FineWineProject/Endfield_FineWine)**（MIT / LGPL-2.1-or-later）
+- **[MoltenVK](https://github.com/KhronosGroup/MoltenVK)**（Apache-2.0）
+
+---
+
 ## 协议与免责声明
 
 - 本启动器源码采用 [MIT License](./LICENSE) 开源；

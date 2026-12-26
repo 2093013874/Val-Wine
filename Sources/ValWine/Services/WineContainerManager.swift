@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Darwin
 import Foundation
 import IOKit.hid
 import UniformTypeIdentifiers
@@ -1179,9 +1180,9 @@ final class WineContainerManager: ObservableObject {
                 }
 
                 let targetApp = Bundle.main.bundleURL.standardizedFileURL
+                self.prepareCleanHandOffBeforeExit()
                 try RuntimeUpdater.scheduleAtomicSelfReplaceAndRelaunch(stagedApp: stagedApp, targetApp: targetApp)
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                NSApp.terminate(nil)
+                self.exitImmediatelyForRelaunch()
             } catch RuntimeUpdaterError.cancelled {
                 self.isUpdatingLauncher = false
                 self.launcherUpdateStatus = nil
@@ -1688,25 +1689,70 @@ final class WineContainerManager: ObservableObject {
         statusBannerMessage = "已清理演示模式临时目录（Val-Wine-Demo）"
     }
 
+    private func prepareCleanHandOffBeforeExit() {
+        showUpdateSheet = false
+        showSettingsSheet = false
+        showCommunitySheet = false
+        launchTask?.cancel()
+        monitorTask?.cancel()
+        installTask?.cancel()
+        updateTask?.cancel()
+        saveState()
+        UserDefaults.standard.synchronize()
+        for window in NSApp.windows {
+            window.orderOut(nil)
+        }
+    }
+
+    private func exitImmediatelyForRelaunch() -> Never {
+        Darwin.exit(0)
+    }
+
     private func relaunchSelfApp() {
+        prepareCleanHandOffBeforeExit()
+
         let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
         let escaped = "'" + bundlePath.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let pid = ProcessInfo.processInfo.processIdentifier
-        let cmd = """
-        for _ in $(seq 1 80); do
-            if ! kill -0 \(pid) 2>/dev/null; then break; fi
+        let helperScript = FileManager.default.temporaryDirectory
+            .appendingPathComponent("valwine-relaunch-\(UUID().uuidString).sh")
+        let script = """
+        #!/bin/bash
+        OLD_PID=\(pid)
+        TARGET=\(escaped)
+
+        for _ in $(seq 1 30); do
+            if ! kill -0 "$OLD_PID" 2>/dev/null; then break; fi
             sleep 0.1
         done
-        /usr/bin/open -n \(escaped)
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+            kill -TERM "$OLD_PID" 2>/dev/null || true
+            sleep 0.5
+        fi
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+            kill -9 "$OLD_PID" 2>/dev/null || true
+            sleep 0.3
+        fi
+
+        sleep 0.2
+        /usr/bin/open "$TARGET"
+        rm -f "$0"
         """
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = ["-c", cmd]
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        NSApp.terminate(nil)
+        do {
+            try script.write(to: helperScript, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helperScript.path)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = [helperScript.path]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+        } catch {
+            errorMessage = "重启启动器失败：\(error.localizedDescription)"
+            return
+        }
+        exitImmediatelyForRelaunch()
     }
 
     /// Clean stale Electron singleton locks inside the independent prefix only (prevents ACLOS error 183 bounce)

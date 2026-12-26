@@ -751,12 +751,21 @@ final class RuntimeUpdater: @unchecked Sendable {
         STAGE_DIR=\(shQuote(stagingParent.path))
         BACKUP="${TARGET}.old-\(UUID().uuidString)"
 
-        for _ in $(seq 1 150); do
+        # Wait up to 3s for old process to exit cleanly, then force terminate so no zombie/duplicate remains
+        for _ in $(seq 1 30); do
             if ! kill -0 "$OLD_PID" 2>/dev/null; then
                 break
             fi
             sleep 0.1
         done
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+            kill -TERM "$OLD_PID" 2>/dev/null || true
+            sleep 0.5
+        fi
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+            kill -9 "$OLD_PID" 2>/dev/null || true
+            sleep 0.3
+        fi
 
         if [ -e "$TARGET" ]; then
             mv "$TARGET" "$BACKUP"
@@ -764,7 +773,8 @@ final class RuntimeUpdater: @unchecked Sendable {
         if mv "$STAGED" "$TARGET"; then
             rm -rf "$BACKUP" "$STAGE_DIR"
             /usr/bin/xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
-            /usr/bin/open -n "$TARGET"
+            sleep 0.2
+            /usr/bin/open "$TARGET"
         else
             if [ -e "$BACKUP" ] && [ ! -e "$TARGET" ]; then
                 mv "$BACKUP" "$TARGET" || true
