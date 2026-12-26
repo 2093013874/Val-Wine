@@ -971,7 +971,7 @@ final class WineContainerManager: ObservableObject {
                     showUpdateSheet = true
                 }
             } else if !silent {
-                statusBannerMessage = "启动器与运行时均已是最新版本（v\(manifest.version)）"
+                statusBannerMessage = "启动器 v\(currentLauncherVersion) 与运行时 v\(manifest.version) 均已是最新版本"
                 showUpdateSheet = true
             }
         } catch {
