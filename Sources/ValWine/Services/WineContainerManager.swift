@@ -173,9 +173,30 @@ final class WineContainerManager: ObservableObject {
     func refreshInitialPhase() {
         runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
 
+        // Guard against legacy or accidental binding to an installer binary (e.g. VALORANT_CN_installer_*.exe)
         if let savedPath = state.launcherPath, launcherExists(savedPath) {
-            state.isInstalled = true
-            phase = .ready
+            if !looksLikeInstallerExecutable(savedPath) {
+                state.isInstalled = true
+                phase = .ready
+                return
+            }
+            // Auto-heal: if previously bound to an installer, try to discover the real installed launcher automatically
+            if let found = scanForInstalledLauncher() {
+                state.isInstalled = true
+                state.launcherPath = found.launchTarget
+                state.launcherDisplayName = found.displayName
+                saveState()
+                statusBannerMessage = "已自动将误绑定的安装包纠正为启动器：\(found.displayName)"
+                phase = .ready
+                return
+            }
+            // Otherwise clear invalid installer binding so user can install cleanly
+            state.launcherPath = nil
+            state.launcherDisplayName = nil
+            state.isInstalled = false
+            saveState()
+            errorMessage = "检测到之前绑定的是官方安装包而非已安装的启动器，请拖入安装包完成安装或在设置中指定 aclos-launcher.exe / 无畏契约登录器.exe。"
+            phase = .onboarding
             return
         }
 
@@ -363,7 +384,13 @@ final class WineContainerManager: ObservableObject {
             phase = .installing(progress: 0.22, message: "正在完整初始化独立 Wine 容器与系统盘符服务...")
             if fm.fileExists(atPath: paths.prefixURL.path) {
                 Self.killContainerProcessesSync(runtime: runtime, prefixPath: paths.prefixURL.path)
-                try? fm.removeItem(at: paths.prefixURL)
+                // Preserve non-empty existing prefix as a timestamped backup rather than destructively deleting it
+                let df = DateFormatter()
+                df.dateFormat = "yyyyMMdd-HHmmss"
+                let backupURL = paths.rootURL.appendingPathComponent("prefix.backup-\(df.string(from: Date()))", isDirectory: true)
+                if (try? fm.moveItem(at: paths.prefixURL, to: backupURL)) == nil {
+                    try? fm.removeItem(at: paths.prefixURL)
+                }
             }
             state.containerInitialized = false
 
@@ -844,8 +871,18 @@ final class WineContainerManager: ObservableObject {
         if isDir.boolValue {
             resolvedTarget = scanDirectoryForLauncher(selectedURL)
         } else if selectedURL.pathExtension.lowercased() == "exe" {
-            let winTarget = windowsPathIfInsidePrefix(selectedURL) ?? selectedURL.path
-            resolvedTarget = (winTarget, selectedURL.lastPathComponent)
+            if looksLikeInstallerExecutable(selectedURL.lastPathComponent) {
+                if let existing = scanForInstalledLauncher() {
+                    resolvedTarget = existing
+                    statusBannerMessage = "您选中的是官方安装包，已自动改绑容器内已安装的 \(existing.displayName)"
+                } else {
+                    errorMessage = "您选中的是官方安装包（\(selectedURL.lastPathComponent)），不是已安装的启动器。请将安装包拖入引导区完成安装，或选中已安装目录中的 aclos-launcher.exe / 无畏契约登录器.exe。"
+                    return
+                }
+            } else {
+                let winTarget = windowsPathIfInsidePrefix(selectedURL) ?? selectedURL.path
+                resolvedTarget = (winTarget, selectedURL.lastPathComponent)
+            }
         } else {
             errorMessage = "请选择 .exe 启动器文件或包含启动器的目录。"
             return
@@ -883,33 +920,76 @@ final class WineContainerManager: ObservableObject {
 
     // MARK: - Launcher Auto-Discovery
 
+    private func looksLikeInstallerExecutable(_ target: String) -> Bool {
+        let normalized = target.replacingOccurrences(of: "\\", with: "/")
+        let filename = (normalized as NSString).lastPathComponent.lowercased()
+        guard !filename.isEmpty else { return false }
+        let knownGoodLaunchers = [
+            "aclos-launcher.exe",
+            "无畏契约登录器.exe",
+            "wegame.exe",
+            "riotclientservices.exe",
+            "valorantlauncher.exe"
+        ]
+        if knownGoodLaunchers.contains(filename) {
+            return false
+        }
+        let installerTokens = [
+            "installer", "_setup", "setup_", "-setup", "setup.", "setup64", "setup32", "安装包", "安装程序"
+        ]
+        return installerTokens.contains { filename.contains($0) }
+    }
+
     private func scanForInstalledLauncher() -> (launchTarget: String, displayName: String)? {
         let driveC = paths.driveCURL
+        let driveD = paths.gamesURL
         let fm = FileManager.default
-        guard fm.fileExists(atPath: driveC.path) else { return nil }
 
-        // Priority exact paths inside independent prefix
-        let exactCandidates: [(rel: String, label: String)] = [
-            ("Program Files (x86)/ACLOS/aclos-launcher.exe", "ACLOS 无畏契约启动器"),
-            ("Program Files/ACLOS/aclos-launcher.exe", "ACLOS 无畏契约启动器"),
-            ("Program Files (x86)/WeGame/wegame.exe", "WeGame 启动器"),
-            ("Program Files/WeGame/wegame.exe", "WeGame 启动器"),
-            ("WeGame/wegame.exe", "WeGame 启动器"),
-            ("Riot Games/Riot Client/RiotClientServices.exe", "Riot Client")
-        ]
+        // Priority exact paths inside independent C: prefix
+        if fm.fileExists(atPath: driveC.path) {
+            let exactDriveCCandidates: [(rel: String, label: String)] = [
+                ("Program Files (x86)/ACLOS/aclos-launcher.exe", "ACLOS 无畏契约启动器"),
+                ("Program Files/ACLOS/aclos-launcher.exe", "ACLOS 无畏契约启动器"),
+                ("Program Files (x86)/Tencent Games/VALORANT/无畏契约登录器.exe", "无畏契约登录器"),
+                ("Program Files (x86)/Tencent Games/VALORANT/live/无畏契约登录器.exe", "无畏契约登录器"),
+                ("Program Files/Tencent Games/VALORANT/无畏契约登录器.exe", "无畏契约登录器"),
+                ("Program Files (x86)/WeGame/wegame.exe", "WeGame 启动器"),
+                ("Program Files/WeGame/wegame.exe", "WeGame 启动器"),
+                ("WeGame/wegame.exe", "WeGame 启动器"),
+                ("Riot Games/Riot Client/RiotClientServices.exe", "Riot Client")
+            ]
 
-        for candidate in exactCandidates {
-            let full = driveC.appendingPathComponent(candidate.rel)
-            if fm.fileExists(atPath: full.path) {
-                return ("C:/\(candidate.rel)", candidate.label)
+            for candidate in exactDriveCCandidates {
+                let full = driveC.appendingPathComponent(candidate.rel)
+                if fm.fileExists(atPath: full.path) {
+                    return ("C:/\(candidate.rel)", candidate.label)
+                }
             }
         }
 
-        // Shallow recursive scan across managed D: game root and common C: install roots
+        // Priority exact paths inside managed D: games root
+        if fm.fileExists(atPath: driveD.path) {
+            let exactDriveDCandidates: [(rel: String, label: String)] = [
+                ("ACLOS/aclos-launcher.exe", "ACLOS 无畏契约启动器"),
+                ("VALORANT/无畏契约登录器.exe", "无畏契约登录器"),
+                ("VALORANT/live/无畏契约登录器.exe", "无畏契约登录器"),
+                ("无畏契约/无畏契约登录器.exe", "无畏契约登录器"),
+                ("WeGame/wegame.exe", "WeGame 启动器"),
+                ("Riot Games/Riot Client/RiotClientServices.exe", "Riot Client")
+            ]
+            for candidate in exactDriveDCandidates {
+                let full = driveD.appendingPathComponent(candidate.rel)
+                if fm.fileExists(atPath: full.path) {
+                    return ("D:/\(candidate.rel)", candidate.label)
+                }
+            }
+        }
+
+        // Fast shallow scan skipping heavy game asset trees (Engine/Content/Paks/Plugins)
         let searchRoots = [
-            paths.gamesURL,
             driveC.appendingPathComponent("Program Files (x86)"),
             driveC.appendingPathComponent("Program Files"),
+            driveD,
             driveC.appendingPathComponent("Riot Games"),
             driveC.appendingPathComponent("WeGame"),
             driveC.appendingPathComponent("Tencent")
@@ -930,19 +1010,34 @@ final class WineContainerManager: ObservableObject {
             "riotclientservices.exe",
             "valorantlauncher.exe"
         ]
+        let skippedFolders: Set<String> = [
+            "content", "paks", "engine", "plugins", "saved", "logs",
+            "cache", "shaders", "movies", "locales", "webcache", "gpucache"
+        ]
         let fm = FileManager.default
+        let baseDepth = directory.standardizedFileURL.pathComponents.count
         guard let enumerator = fm.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) else { return nil }
 
         var matchedByPriority: [Int: URL] = [:]
         var scanned = 0
         for case let fileURL as URL in enumerator {
-            scanned += 1
-            if scanned > 4000 { break }
+            let values = try? fileURL.resourceValues(forKeys: [.isDirectoryKey])
             let lower = fileURL.lastPathComponent.lowercased()
+            if values?.isDirectory == true {
+                let depth = fileURL.standardizedFileURL.pathComponents.count - baseDepth
+                if depth >= 5 || skippedFolders.contains(lower) {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+
+            scanned += 1
+            if scanned > 6000 { break }
+            if looksLikeInstallerExecutable(lower) { continue }
             if let idx = preferredNames.firstIndex(of: lower) {
                 if matchedByPriority[idx] == nil {
                     matchedByPriority[idx] = fileURL
@@ -1312,8 +1407,18 @@ final class WineContainerManager: ObservableObject {
             return
         }
 
-        guard let target = state.launcherPath, launcherExists(target) else {
-            errorMessage = "未找到已绑定的启动器，请重新引导安装或从顶部「容器」菜单重新指定。"
+        var target: String
+        if let saved = state.launcherPath, launcherExists(saved), !looksLikeInstallerExecutable(saved) {
+            target = saved
+        } else if let found = scanForInstalledLauncher() {
+            state.isInstalled = true
+            state.launcherPath = found.launchTarget
+            state.launcherDisplayName = found.displayName
+            saveState()
+            target = found.launchTarget
+            statusBannerMessage = "已自动纠正并绑定启动器：\(found.displayName)"
+        } else {
+            errorMessage = "未找到已安装的官方启动器（请勿绑定安装包 .exe），请重新引导安装或在「设置 -> 指定启动器 .exe」中选中 aclos-launcher.exe 或 无畏契约登录器.exe。"
             phase = .onboarding
             return
         }
