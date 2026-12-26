@@ -44,6 +44,9 @@ struct MainContentView: View {
         .sheet(isPresented: $manager.showSettingsSheet) {
             SettingsSheetView(manager: manager)
         }
+        .sheet(isPresented: $manager.showCommunitySheet) {
+            CommunityGroupSheetView(manager: manager)
+        }
         .onAppear {
             withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) {
                 pulseDot = true
@@ -164,6 +167,31 @@ struct MainContentView: View {
                     }
                     .buttonStyle(.plain)
                     .help("打开容器设置与 macOS 权限重新授权")
+                    .onHover { hovering in
+                        if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                    }
+
+                    Button(action: { manager.showCommunitySheet = true }) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "bubble.left.and.bubble.right.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.valRed)
+                            Text("进入交流群")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .tracking(0.4)
+                        }
+                        .foregroundStyle(.white.opacity(0.86))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.38))
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("加入 Val-Wine 交流群（QQ 群号 752982713）")
                     .onHover { hovering in
                         if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
                     }

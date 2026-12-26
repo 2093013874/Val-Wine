@@ -27,6 +27,7 @@ final class WineContainerManager: ObservableObject {
     @Published var launcherUpdateError: String? = nil
     @Published var showUpdateSheet: Bool = false
     @Published var showSettingsSheet: Bool = false
+    @Published var showCommunitySheet: Bool = false
 
     // MARK: - macOS Permissions & Demo Mode State
     @Published var microphonePermissionState: MacOSPermissionState = .unknown

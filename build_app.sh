@@ -92,9 +92,12 @@ else
     done
 fi
 
-# 预留图标位
+# 预留图标位与交流群二维码资源
 if [[ -f "$SCRIPT_DIR/Resources/AppIcon.icns" ]]; then
     cp -f "$SCRIPT_DIR/Resources/AppIcon.icns" "$OUTPUT_APP/Contents/Resources/AppIcon.icns"
+fi
+if [[ -f "$SCRIPT_DIR/Resources/qq-group-qr.png" ]]; then
+    cp -f "$SCRIPT_DIR/Resources/qq-group-qr.png" "$OUTPUT_APP/Contents/Resources/qq-group-qr.png"
 fi
 
 # 可选嵌入 ARM64EC Wine 运行时（默认留空槽，支持开发期自动定位或随时嵌入）
