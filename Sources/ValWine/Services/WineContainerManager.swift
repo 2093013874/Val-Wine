@@ -1,0 +1,1503 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+@MainActor
+final class WineContainerManager: ObservableObject {
+    @Published var state: ContainerState
+    @Published var phase: LauncherPhase = .onboarding
+    @Published var elapsedSeconds: Int = 0
+    @Published var statusBannerMessage: String? = nil
+    @Published var errorMessage: String? = nil
+    @Published var runtimeInfo: WineRuntimeInfo? = nil
+    @Published var needsManualLauncherPick: Bool = false
+
+    // MARK: - Cloud Runtime Updater State
+    @Published var localRuntimeVersion: String? = nil
+    @Published var latestManifest: RuntimeManifest? = nil
+    @Published var isCheckingUpdate: Bool = false
+    @Published var isUpdatingRuntime: Bool = false
+    @Published var updateProgress: RuntimeUpdateProgress? = nil
+    @Published var updateErrorMessage: String? = nil
+    @Published var showUpdateSheet: Bool = false
+
+    let paths = ContainerPaths()
+    private let runtimeUpdater = RuntimeUpdater()
+
+    private var timer: Timer?
+    private var launchStartedAt: Date?
+    private var activeProcess: Process?
+    private var launchTask: Task<Void, Never>?
+    private var monitorTask: Task<Void, Never>?
+    private var installTask: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
+    private var installerProcess: Process?
+    private var manualInstallFinished: Bool = false
+
+    init() {
+        let loaded = Self.loadState(from: ContainerPaths().stateURL)
+        self.state = loaded
+        self.runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: loaded.customRuntimePath)
+        self.localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: paths)?.version ?? loaded.installedRuntimeVersion
+        refreshInitialPhase()
+        Task { [weak self] in
+            await self?.checkForRuntimeUpdates(silent: true)
+        }
+    }
+
+    var hasRuntimeUpdate: Bool {
+        guard let latest = latestManifest else { return false }
+        if !RuntimeUpdater.hasUsableManagedRuntime(paths: paths) {
+            return true
+        }
+        return VersionComparator.isOlder(localRuntimeVersion, than: latest.version)
+    }
+
+    var isForceUpdateRequired: Bool {
+        guard let minVer = latestManifest?.minRequiredVersion, !minVer.isEmpty else { return false }
+        if runtimeInfo == nil { return true }
+        return VersionComparator.isOlder(localRuntimeVersion, than: minVer)
+    }
+
+    // MARK: - Formatted Timer
+
+    var formattedElapsedTime: String {
+        let h = elapsedSeconds / 3600
+        let m = (elapsedSeconds % 3600) / 60
+        let s = elapsedSeconds % 60
+        return String(format: "%02d:%02d:%02d", h, m, s)
+    }
+
+    // MARK: - State Persistence & Initial Detection
+
+    private static func loadState(from url: URL) -> ContainerState {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(ContainerState.self, from: data) else {
+            return ContainerState()
+        }
+        return decoded
+    }
+
+    func saveState() {
+        do {
+            try FileManager.default.createDirectory(at: paths.configURL, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(state)
+            try data.write(to: paths.stateURL, options: .atomic)
+        } catch {
+            errorMessage = "保存配置失败：\(error.localizedDescription)"
+        }
+    }
+
+    func refreshInitialPhase() {
+        runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+
+        if let savedPath = state.launcherPath, launcherExists(savedPath) {
+            state.isInstalled = true
+            phase = .ready
+            return
+        }
+
+        // Auto-discover if prefix already contains a launcher
+        if let found = scanForInstalledLauncher() {
+            state.isInstalled = true
+            state.launcherPath = found.launchTarget
+            state.launcherDisplayName = found.displayName
+            saveState()
+            phase = .ready
+        } else {
+            state.isInstalled = false
+            phase = .onboarding
+        }
+    }
+
+    // MARK: - Container Directory & Config Bootstrapping
+
+    func ensureIndependentContainerLayout() throws {
+        let fm = FileManager.default
+        // Note: Do NOT pre-create prefix/ or prefix/drive_c/windows/ before wineboot -u,
+        // otherwise wineboot skips early system32 setup and services.exe fails with error 267,
+        // leaving MountMgr/RpcSs/PlugPlay unregistered in system.reg.
+        for dir in [paths.rootURL, paths.gamesURL, paths.configURL, paths.logsURL, paths.cacheURL, paths.dxmtCacheURL] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try fm.createDirectory(at: paths.gamesURL.appendingPathComponent("VALORANT", isDirectory: true), withIntermediateDirectories: true)
+
+        // Independent cross86-config.json (auto-migrate legacy invalid schema or unsafe Relaxed default TSO)
+        let needWriteCross86: Bool = {
+            guard fm.fileExists(atPath: paths.cross86ConfigURL.path),
+                  let existing = try? String(contentsOf: paths.cross86ConfigURL, encoding: .utf8) else {
+                return true
+            }
+            return existing.contains("hideHypervisor")
+                || existing.contains("enableSharedCodeCache")
+                || existing.contains("\"tso_mode\": \"Relaxed\"")
+        }()
+        if needWriteCross86 {
+            let cross86JSON = """
+            {
+              "version": 1,
+              "defaults": {
+                "translation": {
+                  "tso_mode": "AcqRel",
+                  "vector_tso_mode": "Relaxed",
+                  "x87_precision": "Double"
+                },
+                "shared_code_cache": true
+              },
+              "profiles": [
+                {
+                  "name": "aclos-proxy-compat",
+                  "match": {
+                    "executable": "AclosGameProxy.exe"
+                  },
+                  "options": {
+                    "preset": "compat"
+                  }
+                },
+                {
+                  "name": "valorant-game-acqrel",
+                  "match": {
+                    "executable": "VALORANT-Win64-Shipping.exe"
+                  },
+                  "options": {
+                    "translation": {
+                      "tso_mode": "AcqRel",
+                      "vector_tso_mode": "Relaxed",
+                      "x87_precision": "Double"
+                    },
+                    "shared_code_cache": true
+                  }
+                }
+              ]
+            }
+            """
+            try cross86JSON.write(to: paths.cross86ConfigURL, atomically: true, encoding: .utf8)
+        }
+
+        // Independent dxmt.conf (authentic Apple Silicon GPU passthrough; unlock FPS & D3D11_1 feature level)
+        let needWriteDXMT: Bool = {
+            guard fm.fileExists(atPath: paths.dxmtConfigURL.path),
+                  let existing = try? String(contentsOf: paths.dxmtConfigURL, encoding: .utf8) else {
+                return true
+            }
+            return !existing.contains("d3d11.maxFeatureLevel")
+        }()
+        if needWriteDXMT {
+            let dxmtConf = """
+            # Val-Wine Independent DXMT Configuration
+            d3d11.maxFeatureLevel = 11_1
+            dxgi.syncInterval = 0
+            d3d11.preferredMaxFrameRate = 0
+            """
+            try dxmtConf.write(to: paths.dxmtConfigURL, atomically: true, encoding: .utf8)
+        }
+
+        saveState()
+    }
+
+    /// Build clean, isolated Wine environment dictionary for our independent container
+    private func buildWineEnvironment(runtime: WineRuntimeInfo) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+
+        // Strip proxy variables that interfere with Tencent / Riot auth & anti-cheat
+        let strippedKeys = [
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "npm_config_https_proxy", "NPM_CONFIG_HTTPS_PROXY",
+            "npm_config_no_proxy", "NPM_CONFIG_NO_PROXY"
+        ]
+        for key in strippedKeys {
+            env.removeValue(forKey: key)
+        }
+
+        env["WINEPREFIX"] = paths.prefixURL.path
+        env["WINEDEBUG"] = state.developerMode
+            ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,trace+ntoskrnl,trace+service,-unwind,-virtual"
+            : "-all"
+        env["WINEDLLOVERRIDES"] = "winegstreamer,msmpeg2vdec,nvngx="
+        env["CROSS86_CONFIG"] = "C:\\windows\\cross86-config.json"
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = runtime.libURL.path
+        env["VK_ICD_FILENAMES"] = runtime.vulkanICDURL.path
+        env["VK_DRIVER_FILES"] = runtime.vulkanICDURL.path
+        env["MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"] = "1"
+        env["MVK_CONFIG_LOG_LEVEL"] = "1"
+        env["MTL_HUD_ENABLED"] = state.metalHUDEnabled ? "1" : "0"
+        env["FINEWINE_METAL_HUD_GAME_ONLY"] = "1"
+        env["FINEWINE_METALFX_AUTO"] = "0"
+        env["FINEWINE_RAW_MOUSE"] = "1"
+        env["WINEMAC_RAW_SOURCE"] = "hid"
+        env["WINEMAC_RAW_SOURCE_REQUEST_PERMISSION"] = "1"
+        env["WINE_FORCE_4_3"] = state.force43Stretch ? "1" : "0"
+
+        if FileManager.default.fileExists(atPath: runtime.dxmtDllPath.path) {
+            env["WINEDLLPATH"] = runtime.dxmtDllPath.path
+        }
+        env["DXMT_CONFIG_FILE"] = paths.dxmtConfigURL.path
+        env["DXMT_SHADER_CACHE_PATH"] = paths.dxmtCacheURL.path
+        env["DXMT_LOG_LEVEL"] = "info"
+
+        return env
+    }
+
+    private func createSessionLogFile(prefix: String) -> URL {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let name = "\(prefix)-\(formatter.string(from: Date())).log"
+        let url = paths.logsURL.appendingPathComponent(name)
+        try? FileManager.default.createDirectory(at: paths.logsURL, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        return url
+    }
+
+    // MARK: - Container Initialization (wineboot + CJK fonts + overrides)
+
+    /// Read a Wine registry file safely without failing on non-UTF-8 bytes
+    private static func readRegistryText(at url: URL) -> String? {
+        if let utf8 = try? String(contentsOf: url, encoding: .utf8) {
+            return utf8
+        }
+        return try? String(contentsOf: url, encoding: .isoLatin1)
+    }
+
+    /// Verify that the Wine prefix completed full wine.inf service registration (MountMgr, etc.)
+    private func isPrefixHealthy() -> Bool {
+        let fm = FileManager.default
+        let system32 = paths.driveCURL.appendingPathComponent("windows/system32", isDirectory: true)
+        guard fm.fileExists(atPath: paths.systemRegURL.path),
+              fm.fileExists(atPath: system32.path),
+              let regContent = Self.readRegistryText(at: paths.systemRegURL) else {
+            return false
+        }
+        return regContent.contains("Services\\\\MountMgr")
+    }
+
+    private func initializePrefixIfNeeded(runtime: WineRuntimeInfo, logURL: URL) async throws {
+        let fm = FileManager.default
+        let env = buildWineEnvironment(runtime: runtime)
+
+        // 1. Run clean wineboot -u if prefix is missing or incomplete (e.g. missing MountMgr service).
+        // Never pre-create prefix/drive_c/windows before wineboot -u!
+        if !isPrefixHealthy() {
+            phase = .installing(progress: 0.22, message: "正在完整初始化独立 Wine 容器与系统盘符服务...")
+            if fm.fileExists(atPath: paths.prefixURL.path) {
+                Self.killContainerProcessesSync(runtime: runtime, prefixPath: paths.prefixURL.path)
+                try? fm.removeItem(at: paths.prefixURL)
+            }
+            state.containerInitialized = false
+
+            var bootEnv = env
+            bootEnv.removeValue(forKey: "CROSS86_CONFIG")
+            let baseOverrides = bootEnv["WINEDLLOVERRIDES"] ?? ""
+            bootEnv["WINEDLLOVERRIDES"] = baseOverrides.isEmpty ? "mscoree,mshtml=" : "\(baseOverrides);mscoree,mshtml="
+            try await runProcessAndWait(
+                executable: runtime.wineExecutable,
+                arguments: ["wineboot", "-u"],
+                environment: bootEnv,
+                logURL: logURL,
+                workingDirectory: paths.rootURL
+            )
+            // Wait for wineserver to flush registry files completely
+            _ = try? await runProcessAndWait(
+                executable: runtime.wineserverExecutable,
+                arguments: ["-w"],
+                environment: bootEnv,
+                logURL: logURL,
+                workingDirectory: paths.rootURL
+            )
+        }
+
+        // 2. Copy cross86-config.json AFTER wineboot -u finishes creating C:\windows
+        let windowsDir = paths.driveCURL.appendingPathComponent("windows", isDirectory: true)
+        try fm.createDirectory(at: windowsDir, withIntermediateDirectories: true)
+        let prefixCross86 = windowsDir.appendingPathComponent("cross86-config.json")
+        if fm.fileExists(atPath: prefixCross86.path) {
+            try? fm.removeItem(at: prefixCross86)
+        }
+        try fm.copyItem(at: paths.cross86ConfigURL, to: prefixCross86)
+
+        // 3. Ensure managed D: game drive mapping (d: -> ../../games) always exists
+        try ensureGameDriveMapping()
+
+        // 4. Configure Chinese font mapping, managed drive types & known override exclusions
+        if !state.containerInitialized || !areCoreFontsAndBaselineApplied() {
+            phase = .installing(progress: 0.48, message: "正在配置独立游戏盘 D:、TrueType 字体与安全基线...")
+            try configureFontsAndOverrides(runtime: runtime, env: env, logURL: logURL)
+            try await importRuntimeRootCertIfPresent(runtime: runtime, env: env, logURL: logURL)
+            state.containerInitialized = true
+            saveState()
+        } else {
+            // Re-apply managed drive type registry idempotently for existing prefixes
+            try applyManagedDrivesRegistry(runtime: runtime, env: env, logURL: logURL)
+            try? await importRuntimeRootCertIfPresent(runtime: runtime, env: env, logURL: logURL)
+        }
+
+        // 5. Flush and restart wineserver so mountmgr.sys picks up updated D: symlink & Software\Wine\Drives
+        _ = try? await runProcessAndWait(
+            executable: runtime.wineserverExecutable,
+            arguments: ["-k"],
+            environment: env,
+            logURL: logURL,
+            workingDirectory: paths.rootURL
+        )
+    }
+
+    private func ensureGameDriveMapping() throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: paths.gamesURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: paths.gamesURL.appendingPathComponent("VALORANT", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: paths.dosdevicesURL, withIntermediateDirectories: true)
+
+        let driveD = paths.dosdevicesURL.appendingPathComponent("d:")
+        if fm.fileExists(atPath: driveD.path) || (try? fm.attributesOfItem(atPath: driveD.path)) != nil {
+            let currentTarget = try? fm.destinationOfSymbolicLink(atPath: driveD.path)
+            if currentTarget != "../../games" {
+                try? fm.removeItem(at: driveD)
+                try fm.createSymbolicLink(atPath: driveD.path, withDestinationPath: "../../games")
+            }
+        } else {
+            try fm.createSymbolicLink(atPath: driveD.path, withDestinationPath: "../../games")
+        }
+    }
+
+    private func applyManagedDrivesRegistry(runtime: WineRuntimeInfo, env: [String: String], logURL: URL) throws {
+        let regContent = """
+        Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Wine\\Drives]\r\n\
+        "c:"="hd"\r\n\
+        "d:"="hd"\r\n\
+        "z:"="network"\r\n
+        """
+        let tmpReg = paths.configURL.appendingPathComponent("drives.reg")
+        var utf16Data = Data([0xFF, 0xFE])
+        if let body = regContent.data(using: .utf16LittleEndian) {
+            utf16Data.append(body)
+        }
+        try utf16Data.write(to: tmpReg, options: .atomic)
+        let proc = Process()
+        proc.executableURL = runtime.wineExecutable
+        proc.arguments = ["regedit", "/S", tmpReg.path]
+        proc.environment = env
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            handle.seekToEndOfFile()
+            proc.standardOutput = handle
+            proc.standardError = handle
+        }
+        try proc.run()
+        proc.waitUntilExit()
+    }
+
+    /// Verify that standard TrueType fonts, SecureBoot state, Mac Driver, and cross86 cache service are in place
+    private func areCoreFontsAndBaselineApplied() -> Bool {
+        let fm = FileManager.default
+        let fontCandidates = ["tahoma.ttf", "arial.ttf", "msyh.ttc"].map {
+            paths.driveCURL.appendingPathComponent("windows/Fonts/\($0)")
+        }
+        let hasAnyCoreFont = fontCandidates.contains { fm.fileExists(atPath: $0.path) }
+        let cacheSvc = paths.driveCURL.appendingPathComponent("windows/system32/cross86-cache-service.exe")
+        guard hasAnyCoreFont,
+              fm.fileExists(atPath: cacheSvc.path),
+              let sysReg = Self.readRegistryText(at: paths.systemRegURL),
+              let usrReg = Self.readRegistryText(at: paths.userRegURL) else {
+            return false
+        }
+        return sysReg.contains("\"Tahoma (TrueType)\"")
+            && sysReg.contains("\"UEFISecureBootEnabled\"=dword:00000001")
+            && usrReg.contains("Software\\\\Wine\\\\Mac Driver")
+    }
+
+    private func syncCacheServiceBinary(runtime: WineRuntimeInfo) {
+        let fm = FileManager.default
+        let rtCacheSvc = runtime.rootURL.appendingPathComponent("lib/wine/aarch64-windows/cross86-cache-service.exe")
+        let dstCacheSvc = paths.driveCURL.appendingPathComponent("windows/system32/cross86-cache-service.exe")
+        guard fm.fileExists(atPath: rtCacheSvc.path) else { return }
+        let srcSize = (try? fm.attributesOfItem(atPath: rtCacheSvc.path)[.size] as? NSNumber)?.int64Value
+        let dstSize = (try? fm.attributesOfItem(atPath: dstCacheSvc.path)[.size] as? NSNumber)?.int64Value
+        if !fm.fileExists(atPath: dstCacheSvc.path) || srcSize != dstSize {
+            try? fm.removeItem(at: dstCacheSvc)
+            try? fm.copyItem(at: rtCacheSvc, to: dstCacheSvc)
+        }
+    }
+
+    private func configureFontsAndOverrides(runtime: WineRuntimeInfo, env: [String: String], logURL: URL) throws {
+        let fm = FileManager.default
+        let fontsDir = paths.driveCURL.appendingPathComponent("windows/Fonts", isDirectory: true)
+        try fm.createDirectory(at: fontsDir, withIntermediateDirectories: true)
+
+        // 1. Copy/update cross86-cache-service.exe from runtime into prefix system32 if available
+        syncCacheServiceBinary(runtime: runtime)
+
+        // 2. Physically copy macOS CJK & standard Latin TrueType fonts into drive_c/windows/Fonts
+        // (NOT symlinks, because win32u/freetype.c filters out paths resolving into /System/Library/Fonts/).
+        let systemCJKCandidates: [(path: String, fontName: String, destName: String)] = [
+            ("/System/Library/Fonts/STHeiti Medium.ttc", "Heiti SC", "msyh.ttc"),
+            ("/System/Library/Fonts/STHeiti Light.ttc", "Heiti SC", "msyh.ttc"),
+            ("/System/Library/Fonts/Supplemental/Songti.ttc", "Songti SC", "simsun.ttc")
+        ]
+
+        var linkedFontFile = "msyh.ttc"
+        var linkedFontFace = "Heiti SC"
+        var copiedMainCJK = false
+
+        for candidate in systemCJKCandidates where fm.fileExists(atPath: candidate.path) {
+            if candidate.destName == "msyh.ttc" && copiedMainCJK { continue }
+            let dest = fontsDir.appendingPathComponent(candidate.destName)
+            if let attrs = try? fm.attributesOfItem(atPath: dest.path),
+               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                try? fm.removeItem(at: dest)
+            }
+            if !fm.fileExists(atPath: dest.path) {
+                try? fm.copyItem(atPath: candidate.path, toPath: dest.path)
+            }
+            if candidate.destName == "msyh.ttc" {
+                linkedFontFile = candidate.destName
+                linkedFontFace = candidate.fontName
+                copiedMainCJK = true
+            }
+        }
+
+        let latinFontCopies: [(src: String, destName: String)] = [
+            ("/System/Library/Fonts/Supplemental/Tahoma.ttf", "tahoma.ttf"),
+            ("/System/Library/Fonts/Supplemental/Tahoma Bold.ttf", "tahomabd.ttf"),
+            ("/System/Library/Fonts/Supplemental/Arial.ttf", "arial.ttf"),
+            ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", "arialbd.ttf"),
+            ("/System/Library/Fonts/Supplemental/Times New Roman.ttf", "times.ttf"),
+            ("/System/Library/Fonts/Supplemental/Courier New.ttf", "cour.ttf"),
+            ("/System/Library/Fonts/Supplemental/Microsoft Sans Serif.ttf", "micross.ttf")
+        ]
+        for font in latinFontCopies where fm.fileExists(atPath: font.src) {
+            let dest = fontsDir.appendingPathComponent(font.destName)
+            if let attrs = try? fm.attributesOfItem(atPath: dest.path),
+               attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+                try? fm.removeItem(at: dest)
+            }
+            if !fm.fileExists(atPath: dest.path) {
+                try? fm.copyItem(atPath: font.src, toPath: dest.path)
+            }
+        }
+
+        // 3. Write UTF-16LE with BOM so Wine regedit parses hex(7) REG_MULTI_SZ cleanly (no double-NUL).
+        // Register TrueType fonts in HKLM\...\Fonts so DirectWrite (Chromium/Electron) never sees 0 fonts!
+        // Note: Do NOT put Tahoma or Microsoft Sans Serif in FontSubstitutes (Wine drops SystemLink).
+        let linkHex = utf16RegMultiSZ(["\(linkedFontFile),\(linkedFontFace)"])
+        let regContent = """
+        Windows Registry Editor Version 5.00\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\r\n\
+        "winegstreamer"=""\r\n\
+        "msmpeg2vdec"=""\r\n\
+        "nvngx"=""\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\VALORANT-Win64-Shipping.exe\\DllOverrides]\r\n\
+        "*cross_core64"=""\r\n\
+        "cross_core64"=""\r\n\
+        "nvngx"=""\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Wine\\Fonts]\r\n\
+        "Codepages"="936,936"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]\r\n\
+        "AllowSetGamma"=dword:00000000\r\n\
+        "CursorClippingLocksWindows"="n"\r\n\
+        "GrabFullscreen"="y"\r\n\
+        "RetinaMode"="Y"\r\n\
+        "WindowsFloatWhenInactive"="none"\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Wine\\Drives]\r\n\
+        "c:"="hd"\r\n\
+        "d:"="hd"\r\n\
+        "z:"="network"\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\SecureBoot\\State]\r\n\
+        "UEFISecureBootEnabled"=dword:00000001\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion]\r\n\
+        "CurrentBuild"="22631"\r\n\
+        "CurrentBuildNumber"="22631"\r\n\
+        "DisplayVersion"="23H2"\r\n\
+        "ProductName"="Windows 11 Pro"\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]\r\n\
+        "Arial (TrueType)"="arial.ttf"\r\n\
+        "Arial Bold (TrueType)"="arialbd.ttf"\r\n\
+        "Courier New (TrueType)"="cour.ttf"\r\n\
+        "Microsoft Sans Serif (TrueType)"="micross.ttf"\r\n\
+        "Microsoft YaHei & Microsoft YaHei UI (TrueType)"="msyh.ttc"\r\n\
+        "SimSun & NSimSun (TrueType)"="simsun.ttc"\r\n\
+        "Tahoma (TrueType)"="tahoma.ttf"\r\n\
+        "Tahoma Bold (TrueType)"="tahomabd.ttf"\r\n\
+        "Times New Roman (TrueType)"="times.ttf"\r\n\
+        "Segoe UI (TrueType)"="arial.ttf"\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]\r\n\
+        "MS Shell Dlg"="\(linkedFontFace)"\r\n\
+        "MS Shell Dlg 2"="\(linkedFontFace)"\r\n\
+        "Microsoft YaHei"="\(linkedFontFace)"\r\n\
+        "Microsoft YaHei UI"="\(linkedFontFace)"\r\n\
+        "SimSun"="\(linkedFontFace)"\r\n\r\n\
+        [HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]\r\n\
+        "Tahoma"=hex(7):\(linkHex)\r\n\
+        "Microsoft Sans Serif"=hex(7):\(linkHex)\r\n\
+        "Segoe UI"=hex(7):\(linkHex)\r\n\
+        "Arial"=hex(7):\(linkHex)\r\n
+        """
+
+        let tmpReg = paths.configURL.appendingPathComponent("init-container.reg")
+        var utf16Data = Data([0xFF, 0xFE]) // UTF-16LE BOM
+        if let body = regContent.data(using: .utf16LittleEndian) {
+            utf16Data.append(body)
+        }
+        try utf16Data.write(to: tmpReg, options: .atomic)
+
+        let proc = Process()
+        proc.executableURL = runtime.wineExecutable
+        proc.arguments = ["regedit", "/S", tmpReg.path]
+        proc.environment = env
+        proc.currentDirectoryURL = paths.driveCURL
+        if let handle = try? FileHandle(forWritingTo: logURL) {
+            handle.seekToEndOfFile()
+            proc.standardOutput = handle
+            proc.standardError = handle
+        }
+        try proc.run()
+        proc.waitUntilExit()
+    }
+
+    /// Encode REG_MULTI_SZ hex bytes for Wine regedit import
+    private func utf16RegMultiSZ(_ strings: [String]) -> String {
+        var bytes: [UInt8] = []
+        for s in strings {
+            for unit in s.utf16 {
+                bytes.append(UInt8(unit & 0xFF))
+                bytes.append(UInt8((unit >> 8) & 0xFF))
+            }
+            bytes.append(0)
+            bytes.append(0)
+        }
+        bytes.append(0)
+        bytes.append(0)
+        return bytes.map { String(format: "%02x", $0) }.joined(separator: ",")
+    }
+
+    // MARK: - Onboarding: Drag & Drop Installer / Existing Launcher Selection
+
+    func openOfficialDownloadPage() {
+        NSWorkspace.shared.open(ContainerPaths.officialDownloadURL)
+    }
+
+    func installFromDroppedExecutable(_ fileURL: URL) {
+        errorMessage = nil
+        needsManualLauncherPick = false
+
+        let ext = fileURL.pathExtension.lowercased()
+        guard ext == "exe" || ext == "msi" else {
+            errorMessage = "请拖入 Windows 安装包（.exe 或 .msi），当前文件为 .\(ext.isEmpty ? "未知" : ext)"
+            return
+        }
+
+        runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        guard let runtime = runtimeInfo else {
+            errorMessage = "未检测到 ARM64EC Wine 运行时。请将 runtime 放入 Val-Wine.app/Contents/Resources/runtime 或设置 VAL_WINE_RUNTIME。"
+            return
+        }
+
+        manualInstallFinished = false
+        installTask?.cancel()
+        installTask = Task {
+            do {
+                phase = .installing(progress: 0.1, message: "正在创建独立容器目录 ~/Library/Application Support/Val-Wine ...")
+                try ensureIndependentContainerLayout()
+
+                let logURL = createSessionLogFile(prefix: "install")
+                try await initializePrefixIfNeeded(runtime: runtime, logURL: logURL)
+
+                phase = .installing(progress: 0.72, message: "正在拉起官方安装向导 \(fileURL.lastPathComponent)，完成后请关闭安装窗口...")
+
+                // Copy installer into C:\users\Public\Downloads so it runs from C: instead of Z:\Users\...
+                let fm = FileManager.default
+                let stagingDir = paths.driveCURL.appendingPathComponent("users/Public/Downloads", isDirectory: true)
+                try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                let stagedURL = stagingDir.appendingPathComponent(fileURL.lastPathComponent)
+                if fm.fileExists(atPath: stagedURL.path) {
+                    try? fm.removeItem(at: stagedURL)
+                }
+                try fm.copyItem(at: fileURL, to: stagedURL)
+                let winInstallerPath = "C:\\users\\Public\\Downloads\\\(fileURL.lastPathComponent)"
+
+                var installEnv = buildWineEnvironment(runtime: runtime)
+                installEnv["WINEDEBUG"] = "-all,err+all,-unwind,-virtual"
+                // Pass standard NSIS default install dir (/D=D:\VALORANT) mapped to ~/Library/Application Support/Val-Wine/games/VALORANT
+                let args: [String] = ext == "msi"
+                    ? ["msiexec", "/i", winInstallerPath]
+                    : [winInstallerPath, "/D=D:\\VALORANT"]
+
+                try await runInstallerProcess(
+                    executable: runtime.wineExecutable,
+                    arguments: args,
+                    environment: installEnv,
+                    logURL: logURL
+                )
+
+                // Clean up temporary installer copy after installation wizard exits
+                try? fm.removeItem(at: stagedURL)
+
+                guard !manualInstallFinished && !Task.isCancelled else { return }
+                phase = .installing(progress: 0.92, message: "正在扫描独立容器内已安装的官方启动器...")
+                completeInstallScan(fallbackDroppedFile: fileURL)
+            } catch {
+                guard !manualInstallFinished && !Task.isCancelled else { return }
+                phase = .onboarding
+                errorMessage = "安装过程出错：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Allow user to manually finish waiting and scan if installer spawned a detached child
+    func finishInstallerAndScanNow() {
+        manualInstallFinished = true
+        installTask?.cancel()
+        installTask = nil
+        installerProcess?.terminate()
+        installerProcess = nil
+        completeInstallScan(fallbackDroppedFile: nil)
+    }
+
+    private func completeInstallScan(fallbackDroppedFile: URL?) {
+        if let found = scanForInstalledLauncher() {
+            state.isInstalled = true
+            state.launcherPath = found.launchTarget
+            state.launcherDisplayName = found.displayName
+            saveState()
+            needsManualLauncherPick = false
+            statusBannerMessage = "已自动识别启动器：\(found.displayName)"
+            phase = .ready
+        } else {
+            // Do not blindly assume an installer.exe is the launcher, let user pick
+            needsManualLauncherPick = true
+            phase = .onboarding
+            if let fallback = fallbackDroppedFile {
+                errorMessage = "安装向导已结束，但在容器默认目录未自动发现已知启动器（刚刚运行了 \(fallback.lastPathComponent)）。请点击下方「选择已有启动器」手动指定启动器 .exe。"
+            } else {
+                errorMessage = "未自动发现已知启动器，请点击下方「选择已有启动器」手动指定启动器 .exe 或目录。"
+            }
+        }
+    }
+
+    /// Pick an installer .exe via NSOpenPanel
+    func pickInstallerViaPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择《无畏契约》Windows 官方安装包 (.exe)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = ["exe", "msi"].compactMap { UTType(filenameExtension: $0) }
+        if panel.runModal() == .OK, let url = panel.url {
+            installFromDroppedExecutable(url)
+        }
+    }
+
+    /// Pick an already-installed launcher .exe or folder (inside prefix or anywhere on disk)
+    func pickExistingLauncherViaPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "选择已安装的官方启动器 (.exe) 或启动器所在目录"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if FileManager.default.fileExists(atPath: paths.driveCURL.path) {
+            panel.directoryURL = paths.driveCURL
+        }
+        guard panel.runModal() == .OK, let selectedURL = panel.url else { return }
+
+        errorMessage = nil
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: selectedURL.path, isDirectory: &isDir)
+
+        let resolvedTarget: (launchTarget: String, displayName: String)?
+        if isDir.boolValue {
+            resolvedTarget = scanDirectoryForLauncher(selectedURL)
+        } else if selectedURL.pathExtension.lowercased() == "exe" {
+            let winTarget = windowsPathIfInsidePrefix(selectedURL) ?? selectedURL.path
+            resolvedTarget = (winTarget, selectedURL.lastPathComponent)
+        } else {
+            errorMessage = "请选择 .exe 启动器文件或包含启动器的目录。"
+            return
+        }
+
+        guard let target = resolvedTarget else {
+            errorMessage = "在所选目录中未找到已知启动器可执行文件，请直接选中具体的 .exe 文件。"
+            return
+        }
+
+        Task {
+            do {
+                try ensureIndependentContainerLayout()
+                if let runtime = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath) {
+                    runtimeInfo = runtime
+                    if !isPrefixHealthy() || !state.containerInitialized {
+                        phase = .installing(progress: 0.35, message: "正在初始化独立容器环境与配置...")
+                        let logURL = createSessionLogFile(prefix: "init")
+                        try await initializePrefixIfNeeded(runtime: runtime, logURL: logURL)
+                    }
+                }
+                state.isInstalled = true
+                state.launcherPath = target.launchTarget
+                state.launcherDisplayName = target.displayName
+                saveState()
+                needsManualLauncherPick = false
+                statusBannerMessage = "已绑定启动器：\(target.displayName)"
+                phase = .ready
+            } catch {
+                phase = .onboarding
+                errorMessage = "初始化独立容器失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    // MARK: - Launcher Auto-Discovery
+
+    private func scanForInstalledLauncher() -> (launchTarget: String, displayName: String)? {
+        let driveC = paths.driveCURL
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: driveC.path) else { return nil }
+
+        // Priority exact paths inside independent prefix
+        let exactCandidates: [(rel: String, label: String)] = [
+            ("Program Files (x86)/ACLOS/aclos-launcher.exe", "ACLOS 无畏契约启动器"),
+            ("Program Files/ACLOS/aclos-launcher.exe", "ACLOS 无畏契约启动器"),
+            ("Program Files (x86)/WeGame/wegame.exe", "WeGame 启动器"),
+            ("Program Files/WeGame/wegame.exe", "WeGame 启动器"),
+            ("WeGame/wegame.exe", "WeGame 启动器"),
+            ("Riot Games/Riot Client/RiotClientServices.exe", "Riot Client")
+        ]
+
+        for candidate in exactCandidates {
+            let full = driveC.appendingPathComponent(candidate.rel)
+            if fm.fileExists(atPath: full.path) {
+                return ("C:/\(candidate.rel)", candidate.label)
+            }
+        }
+
+        // Shallow recursive scan across managed D: game root and common C: install roots
+        let searchRoots = [
+            paths.gamesURL,
+            driveC.appendingPathComponent("Program Files (x86)"),
+            driveC.appendingPathComponent("Program Files"),
+            driveC.appendingPathComponent("Riot Games"),
+            driveC.appendingPathComponent("WeGame"),
+            driveC.appendingPathComponent("Tencent")
+        ]
+        for root in searchRoots where fm.fileExists(atPath: root.path) {
+            if let found = scanDirectoryForLauncher(root) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func scanDirectoryForLauncher(_ directory: URL) -> (launchTarget: String, displayName: String)? {
+        let preferredNames = [
+            "aclos-launcher.exe",
+            "无畏契约登录器.exe",
+            "wegame.exe",
+            "riotclientservices.exe",
+            "valorantlauncher.exe"
+        ]
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        var matchedByPriority: [Int: URL] = [:]
+        var scanned = 0
+        for case let fileURL as URL in enumerator {
+            scanned += 1
+            if scanned > 4000 { break }
+            let lower = fileURL.lastPathComponent.lowercased()
+            if let idx = preferredNames.firstIndex(of: lower) {
+                if matchedByPriority[idx] == nil {
+                    matchedByPriority[idx] = fileURL
+                }
+                if idx == 0 { break }
+            }
+        }
+
+        for idx in 0..<preferredNames.count {
+            if let url = matchedByPriority[idx] {
+                let target = windowsPathIfInsidePrefix(url) ?? url.path
+                return (target, url.lastPathComponent)
+            }
+        }
+        return nil
+    }
+
+    private func windowsPathIfInsidePrefix(_ url: URL) -> String? {
+        let candidate = url.standardizedFileURL.path
+        let prefixDriveC = paths.driveCURL.standardizedFileURL.path
+        if candidate.hasPrefix(prefixDriveC + "/") {
+            let relative = String(candidate.dropFirst(prefixDriveC.count + 1))
+            return "C:/\(relative)"
+        }
+        let managedGames = paths.gamesURL.standardizedFileURL.path
+        if candidate.hasPrefix(managedGames + "/") {
+            let relative = String(candidate.dropFirst(managedGames.count + 1))
+            return "D:/\(relative)"
+        }
+        return nil
+    }
+
+    private func launcherExists(_ target: String) -> Bool {
+        guard let hostURL = hostURLForTarget(target) else { return false }
+        return FileManager.default.fileExists(atPath: hostURL.path)
+    }
+
+    private func hostURLForTarget(_ target: String) -> URL? {
+        let lower = target.lowercased()
+        if lower.hasPrefix("c:/") || lower.hasPrefix("c:\\") {
+            let rel = String(target.dropFirst(3)).replacingOccurrences(of: "\\", with: "/")
+            return paths.driveCURL.appendingPathComponent(rel)
+        }
+        if lower.hasPrefix("d:/") || lower.hasPrefix("d:\\") {
+            let rel = String(target.dropFirst(3)).replacingOccurrences(of: "\\", with: "/")
+            return paths.gamesURL.appendingPathComponent(rel)
+        }
+        return URL(fileURLWithPath: target)
+    }
+
+    private func hostDirectoryForTarget(_ target: String) -> URL {
+        if let url = hostURLForTarget(target) {
+            let dir = url.deletingLastPathComponent()
+            if FileManager.default.fileExists(atPath: dir.path) {
+                return dir
+            }
+        }
+        return paths.driveCURL
+    }
+
+    // MARK: - Launch & Stop Game
+
+    func toggleGame() {
+        switch phase {
+        case .ready:
+            if isForceUpdateRequired {
+                showUpdateSheet = true
+                statusBannerMessage = "当前运行时版本低于云端最低要求，请先完成更新"
+                return
+            }
+            startGame()
+        case .running, .launching:
+            stopGame()
+        default:
+            break
+        }
+    }
+
+    // MARK: - Cloud Runtime Check, Full Install & File-Level Hot Update
+
+    func checkForRuntimeUpdates(silent: Bool) async {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        if !silent {
+            updateErrorMessage = nil
+        }
+        defer { isCheckingUpdate = false }
+
+        do {
+            let manifest = try await runtimeUpdater.fetchManifest(baseURLString: state.runtimeUpdateBaseURL)
+            latestManifest = manifest
+            localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: paths)?.version ?? state.installedRuntimeVersion
+            runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+
+            if isForceUpdateRequired {
+                statusBannerMessage = "发现必须升级的运行时 v\(manifest.version)"
+                showUpdateSheet = true
+            } else if hasRuntimeUpdate {
+                statusBannerMessage = "发现云端新版运行时 v\(manifest.version)"
+                if !silent {
+                    showUpdateSheet = true
+                } else if runtimeInfo != nil {
+                    // Auto-prompt once on startup when an update is available
+                    showUpdateSheet = true
+                }
+            } else if !silent {
+                statusBannerMessage = "当前运行时已是最新版本（v\(manifest.version)）"
+                showUpdateSheet = true
+            }
+        } catch {
+            if !silent {
+                updateErrorMessage = "检查更新失败：\(error.localizedDescription)"
+                showUpdateSheet = true
+            }
+        }
+    }
+
+    func startRuntimeUpdate() {
+        guard !isUpdatingRuntime else { return }
+        guard !phase.isRunningOrTransitioning else {
+            updateErrorMessage = "请先关闭正在运行的游戏或官方启动器，再更新运行时。"
+            return
+        }
+
+        updateErrorMessage = nil
+        isUpdatingRuntime = true
+
+        updateTask?.cancel()
+        updateTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let manifest: RuntimeManifest
+                if let cached = self.latestManifest {
+                    manifest = cached
+                } else {
+                    self.updateProgress = RuntimeUpdateProgress(
+                        mode: RuntimeUpdater.hasUsableManagedRuntime(paths: self.paths) ? .hotUpdate : .fullInstall,
+                        fraction: 0.02,
+                        title: "正在拉取云端版本清单...",
+                        detail: RuntimeUpdater.normalizedBaseURL(self.state.runtimeUpdateBaseURL)
+                    )
+                    manifest = try await self.runtimeUpdater.fetchManifest(baseURLString: self.state.runtimeUpdateBaseURL)
+                    self.latestManifest = manifest
+                }
+
+                let mode = try await self.runtimeUpdater.installOrUpdate(
+                    manifest: manifest,
+                    paths: self.paths,
+                    baseURLString: self.state.runtimeUpdateBaseURL
+                ) { [weak self] prog in
+                    Task { @MainActor [weak self] in
+                        self?.updateProgress = prog
+                    }
+                }
+
+                // Refresh resolved runtime & state metadata
+                self.runtimeInfo = RuntimeResolver.resolve(paths: self.paths, customPath: self.state.customRuntimePath)
+                self.localRuntimeVersion = manifest.version
+                self.state.installedRuntimeVersion = manifest.version
+                self.saveState()
+
+                // Synchronize existing container system DLLs & public root certificate without touching user games
+                if let runtime = self.runtimeInfo, self.isPrefixHealthy() {
+                    self.updateProgress = RuntimeUpdateProgress(
+                        mode: mode,
+                        fraction: 0.96,
+                        title: "正在同步容器系统库与公钥证书...",
+                        detail: "保留游戏本体与用户配置"
+                    )
+                    try await self.syncPrefixAfterRuntimeUpdate(runtime: runtime)
+                }
+
+                self.updateProgress = RuntimeUpdateProgress(
+                    mode: mode,
+                    fraction: 1.0,
+                    title: "运行时 v\(manifest.version) 已就绪",
+                    detail: "\(mode.rawValue)完成"
+                )
+                self.isUpdatingRuntime = false
+                self.statusBannerMessage = "已完成\(mode.rawValue)：Val-Wine 运行时 v\(manifest.version)"
+                self.errorMessage = nil
+                self.showUpdateSheet = false
+            } catch RuntimeUpdaterError.cancelled {
+                self.isUpdatingRuntime = false
+                self.updateProgress = nil
+                self.updateErrorMessage = "已取消本次更新"
+            } catch {
+                self.isUpdatingRuntime = false
+                self.updateErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelRuntimeUpdate() {
+        updateTask?.cancel()
+        updateTask = nil
+        isUpdatingRuntime = false
+        updateProgress = nil
+    }
+
+    /// Sync updated runtime DLLs/EXEs/drivers into an existing prefix & import public root cert (never touches games/)
+    private func syncPrefixAfterRuntimeUpdate(runtime: WineRuntimeInfo) async throws {
+        let prefixPath = paths.prefixURL.path
+        await Task.detached {
+            Self.killContainerProcessesSync(runtime: runtime, prefixPath: prefixPath)
+        }.value
+
+        let fm = FileManager.default
+        let archMappings: [(srcSubdir: String, dstSubdir: String, driversDstSubdir: String)] = [
+            ("lib/wine/aarch64-windows", "windows/system32", "windows/system32/drivers"),
+            ("lib/wine/i386-windows", "windows/syswow64", "windows/syswow64/drivers")
+        ]
+
+        for mapping in archMappings {
+            let srcDir = runtime.rootURL.appendingPathComponent(mapping.srcSubdir, isDirectory: true)
+            let dstDir = paths.driveCURL.appendingPathComponent(mapping.dstSubdir, isDirectory: true)
+            let drvDstDir = paths.driveCURL.appendingPathComponent(mapping.driversDstSubdir, isDirectory: true)
+            guard let items = try? fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isRegularFileKey]) else {
+                continue
+            }
+            for srcFile in items {
+                let name = srcFile.lastPathComponent
+                let ext = srcFile.pathExtension.lowercased()
+                let candidateDst = (ext == "sys")
+                    ? drvDstDir.appendingPathComponent(name)
+                    : dstDir.appendingPathComponent(name)
+                if fm.fileExists(atPath: candidateDst.path) {
+                    try? fm.removeItem(at: candidateDst)
+                    try? fm.copyItem(at: srcFile, to: candidateDst)
+                }
+            }
+        }
+
+        syncCacheServiceBinary(runtime: runtime)
+
+        let logURL = createSessionLogFile(prefix: "runtime-sync")
+        var syncEnv = buildWineEnvironment(runtime: runtime)
+        syncEnv["WINEDEBUG"] = "-all"
+
+        try await importRuntimeRootCertIfPresent(runtime: runtime, env: syncEnv, logURL: logURL)
+
+        var bootEnv = syncEnv
+        bootEnv.removeValue(forKey: "CROSS86_CONFIG")
+        let baseOverrides = bootEnv["WINEDLLOVERRIDES"] ?? ""
+        bootEnv["WINEDLLOVERRIDES"] = baseOverrides.isEmpty ? "mscoree,mshtml=" : "\(baseOverrides);mscoree,mshtml="
+        try? await runProcessAndWait(
+            executable: runtime.wineExecutable,
+            arguments: ["wineboot", "-u"],
+            environment: bootEnv,
+            logURL: logURL,
+            workingDirectory: paths.rootURL
+        )
+        _ = try? await runProcessAndWait(
+            executable: runtime.wineserverExecutable,
+            arguments: ["-w"],
+            environment: bootEnv,
+            logURL: logURL,
+            workingDirectory: paths.rootURL
+        )
+        _ = try? await runProcessAndWait(
+            executable: runtime.wineserverExecutable,
+            arguments: ["-k"],
+            environment: bootEnv,
+            logURL: logURL,
+            workingDirectory: paths.rootURL
+        )
+    }
+
+    /// Import public CA certificate bundled inside the runtime (no private keys ever distributed)
+    private func importRuntimeRootCertIfPresent(runtime: WineRuntimeInfo, env: [String: String], logURL: URL) async throws {
+        let fm = FileManager.default
+        let certDir = runtime.rootURL.appendingPathComponent("share/val-wine", isDirectory: true)
+        let certTool = certDir.appendingPathComponent("yuxi_cert_tool.exe")
+        let certDer = certDir.appendingPathComponent("yuxi-root-ca.der")
+        guard fm.fileExists(atPath: certTool.path), fm.fileExists(atPath: certDer.path) else {
+            return
+        }
+
+        let tempDir = paths.driveCURL.appendingPathComponent("windows/Temp", isDirectory: true)
+        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let tmpTool = tempDir.appendingPathComponent("valwine_cert_tool.exe")
+        let tmpDer = tempDir.appendingPathComponent("valwine_root_ca.der")
+        try? fm.removeItem(at: tmpTool)
+        try? fm.removeItem(at: tmpDer)
+        try fm.copyItem(at: certTool, to: tmpTool)
+        try fm.copyItem(at: certDer, to: tmpDer)
+        defer {
+            try? fm.removeItem(at: tmpTool)
+            try? fm.removeItem(at: tmpDer)
+        }
+
+        try? await runProcessAndWait(
+            executable: runtime.wineExecutable,
+            arguments: ["C:\\windows\\Temp\\valwine_cert_tool.exe", "--install", "C:\\windows\\Temp\\valwine_root_ca.der"],
+            environment: env,
+            logURL: logURL,
+            workingDirectory: paths.driveCURL
+        )
+    }
+
+    func startGame() {
+        errorMessage = nil
+        statusBannerMessage = nil
+
+        runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        guard let runtime = runtimeInfo else {
+            errorMessage = "未找到 ARM64EC Wine 运行时（请放置于 App Bundle 的 Resources/runtime 或设置 VAL_WINE_RUNTIME）"
+            return
+        }
+
+        guard let target = state.launcherPath, launcherExists(target) else {
+            errorMessage = "未找到已绑定的启动器，请重新引导安装或从顶部「容器」菜单重新指定。"
+            phase = .onboarding
+            return
+        }
+
+        phase = .launching
+
+        launchTask?.cancel()
+        launchTask = Task {
+            do {
+                try ensureIndependentContainerLayout()
+                try ensureGameDriveMapping()
+                let logURL = createSessionLogFile(prefix: "Val-Wine")
+
+                if !isPrefixHealthy() || !state.containerInitialized {
+                    try await initializePrefixIfNeeded(runtime: runtime, logURL: logURL)
+                } else if !areCoreFontsAndBaselineApplied() {
+                    // Hot-patch existing healthy container with TrueType fonts, SecureBoot, Mac Driver & cache service
+                    let patchEnv = buildWineEnvironment(runtime: runtime)
+                    try configureFontsAndOverrides(runtime: runtime, env: patchEnv, logURL: logURL)
+                    _ = try? await runProcessAndWait(
+                        executable: runtime.wineserverExecutable,
+                        arguments: ["-k"],
+                        environment: patchEnv,
+                        logURL: logURL,
+                        workingDirectory: paths.rootURL
+                    )
+                } else {
+                    syncCacheServiceBinary(runtime: runtime)
+                }
+                guard !Task.isCancelled, phase == .launching else { return }
+
+                // Clear any stale lingering processes in this independent container (prevents ACLOS error 183 singleton bounce)
+                await Task.detached { [prefixPath = paths.prefixURL.path] in
+                    Self.killContainerProcessesSync(runtime: runtime, prefixPath: prefixPath)
+                }.value
+                guard !Task.isCancelled, phase == .launching else { return }
+
+                // Pre-launch hygiene strictly inside our independent prefix
+                performPreLaunchHygiene()
+
+                let env = buildWineEnvironment(runtime: runtime)
+
+                // Sync cross86-config.json before launch
+                let prefixCross86 = paths.driveCURL.appendingPathComponent("windows/cross86-config.json")
+                try? FileManager.default.removeItem(at: prefixCross86)
+                try? FileManager.default.copyItem(at: paths.cross86ConfigURL, to: prefixCross86)
+
+                // Start cross86 shared code cache service if present in independent prefix
+                let cacheServiceExe = paths.driveCURL.appendingPathComponent("windows/system32/cross86-cache-service.exe")
+                if FileManager.default.fileExists(atPath: cacheServiceExe.path) {
+                    let userName = NSUserName()
+                    let cacheDir = paths.driveCURL.appendingPathComponent("users/\(userName)/AppData/Local/cross86/cache", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+                    let cacheProc = Process()
+                    cacheProc.executableURL = runtime.wineExecutable
+                    cacheProc.arguments = [
+                        "C:\\windows\\system32\\cross86-cache-service.exe",
+                        "--cache-dir",
+                        "C:\\users\\\(userName)\\AppData\\Local\\cross86\\cache"
+                    ]
+                    cacheProc.environment = env
+                    cacheProc.currentDirectoryURL = paths.driveCURL
+                    if let h = openAppendFileHandle(for: logURL) {
+                        cacheProc.standardOutput = h
+                        cacheProc.standardError = h
+                    }
+                    try? cacheProc.run()
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+                guard !Task.isCancelled, phase == .launching else { return }
+
+                // Launch the official launcher inside independent container from its own directory
+                let proc = Process()
+                proc.executableURL = runtime.wineExecutable
+                proc.arguments = [target]
+                proc.environment = env
+                proc.currentDirectoryURL = hostDirectoryForTarget(target)
+                if let logHandle = openAppendFileHandle(for: logURL) {
+                    proc.standardOutput = logHandle
+                    proc.standardError = logHandle
+                }
+                try proc.run()
+
+                activeProcess = proc
+                state.lastLaunchedAt = Date()
+                saveState()
+                startTimer()
+                phase = .running
+
+                // Monitor both initial process and wineserver -w so detached child login/game stays tracked
+                monitorTask?.cancel()
+                let wineserverExec = runtime.wineserverExecutable
+                monitorTask = Task { [weak self] in
+                    await Task.detached {
+                        proc.waitUntilExit()
+
+                        // Stage B: wait until all processes inside this independent WINEPREFIX exit
+                        let wsWait = Process()
+                        wsWait.executableURL = wineserverExec
+                        wsWait.arguments = ["-w"]
+                        wsWait.environment = env
+                        wsWait.standardOutput = FileHandle.nullDevice
+                        wsWait.standardError = FileHandle.nullDevice
+                        try? wsWait.run()
+                        wsWait.waitUntilExit()
+                    }.value
+
+                    guard !Task.isCancelled, let self else { return }
+                    if self.phase == .running || self.phase == .launching {
+                        self.stopTimer()
+                        self.activeProcess = nil
+                        self.phase = .ready
+                        self.statusBannerMessage = "游戏进程已全部退出，容器已安全回到就绪态"
+                    }
+                }
+            } catch {
+                stopTimer()
+                phase = .ready
+                errorMessage = "启动失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func stopGame() {
+        guard phase == .running || phase == .launching else { return }
+        phase = .stopping
+        launchTask?.cancel()
+        launchTask = nil
+        monitorTask?.cancel()
+        monitorTask = nil
+
+        let runtime = runtimeInfo ?? RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        let prefixPath = paths.prefixURL.path
+        let procToStop = activeProcess
+        activeProcess = nil
+
+        Task { [weak self] in
+            await Task.detached {
+                procToStop?.terminate()
+                Self.killContainerProcessesSync(runtime: runtime, prefixPath: prefixPath)
+            }.value
+
+            guard let self else { return }
+            self.stopTimer()
+            if self.phase == .stopping {
+                self.phase = .ready
+                self.statusBannerMessage = "已安全关闭游戏并清理独立容器进程"
+            }
+        }
+    }
+
+    /// Force cleanup triggered from macOS menu bar or app termination
+    func forceCleanContainerProcesses() {
+        launchTask?.cancel()
+        launchTask = nil
+        monitorTask?.cancel()
+        monitorTask = nil
+        activeProcess?.terminate()
+        activeProcess = nil
+        stopTimer()
+
+        let runtime = runtimeInfo ?? RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        let prefixPath = paths.prefixURL.path
+
+        Task { [weak self] in
+            await Task.detached {
+                Self.killContainerProcessesSync(runtime: runtime, prefixPath: prefixPath)
+            }.value
+            guard let self else { return }
+            if self.state.isInstalled {
+                self.phase = .ready
+            }
+            self.statusBannerMessage = "已完成独立容器残留进程强制清理"
+        }
+    }
+
+    /// Synchronous cleanup for applicationWillTerminate
+    nonisolated func cleanupOnAppExitSync() {
+        let paths = ContainerPaths()
+        let loaded = Self.loadStateSync(from: paths.stateURL)
+        let runtime = RuntimeResolver.resolve(paths: paths, customPath: loaded.customRuntimePath)
+        Self.killContainerProcessesSync(runtime: runtime, prefixPath: paths.prefixURL.path)
+    }
+
+    nonisolated private static func loadStateSync(from url: URL) -> ContainerState {
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(ContainerState.self, from: data) else {
+            return ContainerState()
+        }
+        return decoded
+    }
+
+    nonisolated private static func killContainerProcessesSync(runtime: WineRuntimeInfo?, prefixPath: String) {
+        // 1. Graceful + forceful wineserver -k scoped strictly to this WINEPREFIX
+        if let runtime {
+            let killProc = Process()
+            killProc.executableURL = runtime.wineserverExecutable
+            killProc.arguments = ["-k"]
+            var env = ProcessInfo.processInfo.environment
+            env["WINEPREFIX"] = prefixPath
+            killProc.environment = env
+            killProc.standardOutput = FileHandle.nullDevice
+            killProc.standardError = FileHandle.nullDevice
+            try? killProc.run()
+            killProc.waitUntilExit()
+        }
+
+        // 2. Scoped cleanup of lingering Wine/Val-Wine child processes referencing our independent prefix
+        let awkEscapedPrefix = prefixPath
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "'\\''")
+        let cmd = """
+        PIDS=$(ps -axo pid=,command= | awk -v pat='\(awkEscapedPrefix)' '
+            index($0, pat) > 0 && ($0 ~ /wine|wineserver|winedevice|cross86|ACLOS|VALORANT|AclosGameProxy|TASLogin|SGuard|AntiCheatExpert/) { print $1 }
+        ' | grep -vwE "^($$|$PPID|\(ProcessInfo.processInfo.processIdentifier))$" || true)
+        if [ -n "$PIDS" ]; then
+            kill -TERM $PIDS 2>/dev/null || true
+            sleep 0.4
+            kill -9 $PIDS 2>/dev/null || true
+        fi
+        """
+        let sh = Process()
+        sh.executableURL = URL(fileURLWithPath: "/bin/bash")
+        sh.arguments = ["-c", cmd]
+        sh.standardOutput = FileHandle.nullDevice
+        sh.standardError = FileHandle.nullDevice
+        try? sh.run()
+        sh.waitUntilExit()
+    }
+
+    /// Clean stale Electron singleton locks inside the independent prefix only (prevents ACLOS error 183 bounce)
+    private func performPreLaunchHygiene() {
+        let fm = FileManager.default
+        let usersDir = paths.driveCURL.appendingPathComponent("users")
+        if let users = try? fm.contentsOfDirectory(at: usersDir, includingPropertiesForKeys: nil) {
+            for user in users {
+                let aclosDir = user.appendingPathComponent("AppData/Roaming/ACLOS")
+                if let entries = try? fm.contentsOfDirectory(at: aclosDir, includingPropertiesForKeys: nil) {
+                    for item in entries where item.lastPathComponent.hasPrefix("Singleton") {
+                        try? fm.removeItem(at: item)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Menu Actions
+
+    func toggleForce43Stretch() {
+        state.force43Stretch.toggle()
+        saveState()
+        statusBannerMessage = state.force43Stretch ? "已开启 4:3 拉伸模式（下次启动生效）" : "已关闭 4:3 拉伸模式（下次启动生效）"
+    }
+
+    func toggleMetalHUD() {
+        state.metalHUDEnabled.toggle()
+        saveState()
+        statusBannerMessage = state.metalHUDEnabled ? "已开启 Metal HUD 监控（下次启动生效）" : "已关闭 Metal HUD 监控（下次启动生效）"
+    }
+
+    func toggleDeveloperMode() {
+        state.developerMode.toggle()
+        saveState()
+        statusBannerMessage = state.developerMode
+            ? "已开启开发者模式：下次启动自动抓取全量诊断日志（-all,err+all,warn/fixme/trace+ntoskrnl,trace+service）"
+            : "已切回正常模式：下次启动恢复 WINEDEBUG=-all 静默运行"
+    }
+
+    func openPrefixDirectory() {
+        try? ensureIndependentContainerLayout()
+        NSWorkspace.shared.open(paths.prefixURL)
+    }
+
+    func openConfigDirectory() {
+        try? ensureIndependentContainerLayout()
+        NSWorkspace.shared.open(paths.configURL)
+    }
+
+    func openLogsDirectory() {
+        try? ensureIndependentContainerLayout()
+        NSWorkspace.shared.open(paths.logsURL)
+    }
+
+    func rerunOnboarding() {
+        if phase.isRunningOrTransitioning {
+            stopGame()
+        }
+        errorMessage = nil
+        needsManualLauncherPick = false
+        phase = .onboarding
+    }
+
+    // MARK: - Timer & Process Helpers
+
+    private func startTimer() {
+        stopTimer()
+        launchStartedAt = Date()
+        elapsedSeconds = 0
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let start = self.launchStartedAt else { return }
+                self.elapsedSeconds = max(0, Int(Date().timeIntervalSince(start)))
+            }
+        }
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+        launchStartedAt = nil
+        elapsedSeconds = 0
+    }
+
+    private func openAppendFileHandle(for url: URL) -> FileHandle? {
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { return nil }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private func runProcessAndWait(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        logURL: URL,
+        workingDirectory: URL? = nil
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let proc = Process()
+            proc.executableURL = executable
+            proc.arguments = arguments
+            proc.environment = environment
+            let fallbackDir = FileManager.default.fileExists(atPath: paths.driveCURL.path) ? paths.driveCURL : paths.rootURL
+            proc.currentDirectoryURL = workingDirectory ?? fallbackDir
+            if let handle = try? FileHandle(forWritingTo: logURL) {
+                handle.seekToEndOfFile()
+                proc.standardOutput = handle
+                proc.standardError = handle
+            }
+            proc.terminationHandler = { _ in
+                continuation.resume()
+            }
+            do {
+                try proc.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    private func runInstallerProcess(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        logURL: URL
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let proc = Process()
+            proc.executableURL = executable
+            proc.arguments = arguments
+            proc.environment = environment
+            proc.currentDirectoryURL = paths.driveCURL
+            if let handle = try? FileHandle(forWritingTo: logURL) {
+                handle.seekToEndOfFile()
+                proc.standardOutput = handle
+                proc.standardError = handle
+            }
+            self.installerProcess = proc
+            proc.terminationHandler = { [weak self] _ in
+                Task { @MainActor in
+                    self?.installerProcess = nil
+                }
+                continuation.resume()
+            }
+            do {
+                try proc.run()
+            } catch {
+                self.installerProcess = nil
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+}

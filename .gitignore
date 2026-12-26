@@ -1,0 +1,35 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+
+# Build & Release Artifacts
+*.app
+*.dmg
+*.zip
+*.tar.xz
+*.tar.gz
+
+# macOS & Editor
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+.vscode/
+.idea/
+
+# Secrets & Local Config (Never Commit)
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.cer
+*.der
+*.csr
+*.srl
+*.log
+*.cxlog
