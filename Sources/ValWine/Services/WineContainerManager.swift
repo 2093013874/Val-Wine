@@ -69,7 +69,12 @@ final class WineContainerManager: ObservableObject {
         let loaded = Self.loadState(from: resolvedPaths.stateURL)
         self.state = loaded
         self.demoModeNextLaunchArmed = DemoModePreferences.isNextLaunchDemoArmed
-        self.runtimeInfo = RuntimeResolver.resolve(paths: resolvedPaths, customPath: loaded.customRuntimePath)
+        self.runtimeInfo = RuntimeResolver.resolve(
+            paths: resolvedPaths,
+            customPath: loaded.customRuntimePath,
+            devRuntimePath: loaded.devRuntimePath,
+            preferDevRuntime: loaded.developerMode
+        )
         self.localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: resolvedPaths)?.version ?? loaded.installedRuntimeVersion
         refreshInitialPhase()
         refreshMacOSPermissionStates()
@@ -80,6 +85,19 @@ final class WineContainerManager: ObservableObject {
 
     var isRunningInDemoSession: Bool {
         paths.isDemoSession
+    }
+
+    var isUsingDevRuntime: Bool {
+        state.developerMode && runtimeInfo?.sourceLabel == "本地开发运行库"
+    }
+
+    private func resolveActiveRuntime() -> WineRuntimeInfo? {
+        RuntimeResolver.resolve(
+            paths: paths,
+            customPath: state.customRuntimePath,
+            devRuntimePath: state.devRuntimePath,
+            preferDevRuntime: state.developerMode
+        )
     }
 
     var hasDemoCacheOnDisk: Bool {
@@ -171,7 +189,7 @@ final class WineContainerManager: ObservableObject {
     }
 
     func refreshInitialPhase() {
-        runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        runtimeInfo = resolveActiveRuntime()
 
         // Guard against legacy or accidental binding to an installer binary (e.g. VALORANT_CN_installer_*.exe)
         if let savedPath = state.launcherPath, launcherExists(savedPath) {
@@ -352,7 +370,7 @@ final class WineContainerManager: ObservableObject {
 
         env["WINEPREFIX"] = paths.prefixURL.path
         env["WINEDEBUG"] = state.developerMode
-            ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,err+mmdevapi,warn+mmdevapi,err+coreaudio,warn+coreaudio,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,fixme+mfplat,fixme+mf,fixme+mfreadwrite,warn+mfplat,fixme+xaudio2,trace+ntoskrnl,trace+service,-unwind,-virtual"
+            ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,err+mmdevapi,warn+mmdevapi,err+coreaudio,warn+coreaudio,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,fixme+mfplat,fixme+mf,fixme+mfreadwrite,warn+mfplat,fixme+xaudio2,trace+service,-unwind,-virtual"
             : "-all"
         env["WINEDLLOVERRIDES"] = "winegstreamer,nvngx="
         env["CROSS86_CONFIG"] = "C:\\windows\\cross86-config.json"
@@ -369,12 +387,40 @@ final class WineContainerManager: ObservableObject {
         env["WINEMAC_RAW_SOURCE_REQUEST_PERMISSION"] = "1"
         env["WINE_FORCE_4_3"] = state.force43Stretch ? "1" : "0"
 
-        if FileManager.default.fileExists(atPath: runtime.dxmtDllPath.path) {
-            env["WINEDLLPATH"] = runtime.dxmtDllPath.path
+        if effectiveGraphicsBackend == .molten3d, let m3dURL = resolvedMolten3DURL {
+            let m3dWineDir = m3dURL.appendingPathComponent("wine", isDirectory: true).path
+            if FileManager.default.fileExists(atPath: runtime.dxmtDllPath.path) {
+                env["WINEDLLPATH"] = "\(m3dWineDir):\(runtime.dxmtDllPath.path)"
+            } else {
+                env["WINEDLLPATH"] = m3dWineDir
+            }
+            env["WINEDLLOVERRIDES"] = "d3d9,d3d11,d3d12,dxgi,nvapi64=n,b;winegstreamer,nvngx="
+            let m3dVulkanLib = m3dURL.appendingPathComponent("vulkan/libMolten3DVulkan.dylib").path
+            if FileManager.default.fileExists(atPath: m3dVulkanLib) {
+                env["WINE_SONAME_LIBVULKAN"] = m3dVulkanLib
+            }
+            let m3dVulkanICD = m3dURL.appendingPathComponent("vulkan/Molten3D_icd.json").path
+            if FileManager.default.fileExists(atPath: m3dVulkanICD) {
+                env["VK_ICD_FILENAMES"] = m3dVulkanICD
+                env["VK_DRIVER_FILES"] = m3dVulkanICD
+            }
+            env["MT3D_BACKEND_DIR"] = m3dURL.appendingPathComponent("backend", isDirectory: true).path
+            env["MT3D_BACKEND"] = "metal"
+            env["MT3D_LOG_PATH"] = paths.logsURL.path
+            env.removeValue(forKey: "MT3DDEBUG")
+            env.removeValue(forKey: "DXMT_CONFIG")
+            env.removeValue(forKey: "DXMT_CONFIG_FILE")
+            env.removeValue(forKey: "DXMT_SHADER_CACHE_PATH")
+            env.removeValue(forKey: "DXMT_LOG_LEVEL")
+        } else {
+            if FileManager.default.fileExists(atPath: runtime.dxmtDllPath.path) {
+                env["WINEDLLPATH"] = runtime.dxmtDllPath.path
+            }
+            env["DXMT_CONFIG_FILE"] = paths.dxmtConfigURL.path
+            env["DXMT_SHADER_CACHE_PATH"] = paths.dxmtCacheURL.path
+            env["DXMT_LOG_LEVEL"] = "info"
+            env["DXMT_CONFIG"] = "dxgi.uncapPresent=True;dxgi.framebufferOnly=True"
         }
-        env["DXMT_CONFIG_FILE"] = paths.dxmtConfigURL.path
-        env["DXMT_SHADER_CACHE_PATH"] = paths.dxmtCacheURL.path
-        env["DXMT_LOG_LEVEL"] = "info"
 
         return env
     }
@@ -787,7 +833,7 @@ final class WineContainerManager: ObservableObject {
             return
         }
 
-        runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        runtimeInfo = resolveActiveRuntime()
         guard let runtime = runtimeInfo else {
             errorMessage = "未检测到 ARM64EC Wine 运行时。请将 runtime 放入 Val-Wine.app/Contents/Resources/runtime 或设置 VAL_WINE_RUNTIME。"
             return
@@ -933,7 +979,7 @@ final class WineContainerManager: ObservableObject {
         Task {
             do {
                 try ensureIndependentContainerLayout()
-                if let runtime = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath) {
+                if let runtime = self.resolveActiveRuntime() {
                     runtimeInfo = runtime
                     if !isPrefixHealthy() || !state.containerInitialized {
                         phase = .installing(progress: 0.35, message: "正在初始化独立容器环境与配置...")
@@ -1167,7 +1213,7 @@ final class WineContainerManager: ObservableObject {
             let manifest = try await runtimeUpdater.fetchManifest(baseURLString: state.runtimeUpdateBaseURL)
             latestManifest = manifest
             localRuntimeVersion = RuntimeUpdater.readLocalVersion(paths: paths)?.version ?? state.installedRuntimeVersion
-            runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+            runtimeInfo = resolveActiveRuntime()
 
             if isForceUpdateRequired {
                 statusBannerMessage = isLauncherForceUpdateRequired
@@ -1236,7 +1282,7 @@ final class WineContainerManager: ObservableObject {
                 }
 
                 // Refresh resolved runtime & state metadata
-                self.runtimeInfo = RuntimeResolver.resolve(paths: self.paths, customPath: self.state.customRuntimePath)
+                self.runtimeInfo = self.resolveActiveRuntime()
                 self.localRuntimeVersion = manifest.version
                 self.state.installedRuntimeVersion = manifest.version
                 self.saveState()
@@ -1438,7 +1484,7 @@ final class WineContainerManager: ObservableObject {
         errorMessage = nil
         statusBannerMessage = nil
 
-        runtimeInfo = RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        runtimeInfo = resolveActiveRuntime()
         guard let runtime = runtimeInfo else {
             errorMessage = "未找到 ARM64EC Wine 运行时（请放置于 App Bundle 的 Resources/runtime 或设置 VAL_WINE_RUNTIME）"
             return
@@ -1498,6 +1544,9 @@ final class WineContainerManager: ObservableObject {
 
                 // Pre-launch hygiene strictly inside our independent prefix
                 performPreLaunchHygiene()
+
+                // Apply or restore graphics backend symlinks cleanly without touching game data
+                syncGraphicsBackendIntoPrefix()
 
                 let env = buildWineEnvironment(runtime: runtime)
 
@@ -1594,7 +1643,7 @@ final class WineContainerManager: ObservableObject {
         monitorTask?.cancel()
         monitorTask = nil
 
-        let runtime = runtimeInfo ?? RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        let runtime = runtimeInfo ?? resolveActiveRuntime()
         let prefixPath = paths.prefixURL.path
         let procToStop = activeProcess
         activeProcess = nil
@@ -1624,7 +1673,7 @@ final class WineContainerManager: ObservableObject {
         activeProcess = nil
         stopTimer()
 
-        let runtime = runtimeInfo ?? RuntimeResolver.resolve(paths: paths, customPath: state.customRuntimePath)
+        let runtime = runtimeInfo ?? resolveActiveRuntime()
         let prefixPath = paths.prefixURL.path
 
         Task { [weak self] in
@@ -1643,7 +1692,12 @@ final class WineContainerManager: ObservableObject {
     nonisolated func cleanupOnAppExitSync() {
         let exitPaths = ContainerPaths(isDemoSession: exitIsDemo)
         let loaded = Self.loadStateSync(from: exitStateURL)
-        let runtime = RuntimeResolver.resolve(paths: exitPaths, customPath: loaded.customRuntimePath)
+        let runtime = RuntimeResolver.resolve(
+            paths: exitPaths,
+            customPath: loaded.customRuntimePath,
+            devRuntimePath: loaded.devRuntimePath,
+            preferDevRuntime: loaded.developerMode
+        )
         Self.killContainerProcessesSync(runtime: runtime, prefixPath: exitPrefixPath)
     }
 
@@ -1928,11 +1982,291 @@ final class WineContainerManager: ObservableObject {
     }
 
     func toggleDeveloperMode() {
+        guard !phase.isRunningOrTransitioning else {
+            statusBannerMessage = "请先关闭正在运行的游戏，再切换开发者模式与运行库。"
+            return
+        }
         state.developerMode.toggle()
+        runtimeInfo = resolveActiveRuntime()
+        saveState()
+        syncGraphicsBackendIntoPrefix()
+        if state.developerMode {
+            let backendTag = effectiveGraphicsBackend.displayName
+            if isUsingDevRuntime, let devName = runtimeInfo?.rootURL.lastPathComponent {
+                statusBannerMessage = "已切至开发版运行库（\(devName) · \(backendTag)，共享游戏数据）并开启诊断日志"
+            } else {
+                statusBannerMessage = "已开启开发者模式（\(backendTag)）：下次启动自动抓取全量诊断日志"
+            }
+        } else {
+            statusBannerMessage = "已切回用户版云端运行库（\(effectiveGraphicsBackend.displayName)，共享游戏数据）：下次启动静默运行"
+        }
+    }
+
+    // MARK: - Graphics Backend Switching (DXMT / Molten3D)
+
+    private static let molten3DSystem32Files: [String] = [
+        "d3d9.dll", "d3d11.dll", "d3d12.dll", "d3d12.dll.so", "dxgi.dll",
+        "libc++.dll", "libLLVM-21.dll", "libunwind.dll", "libwinpthread-1.dll", "nvapi64.dll"
+    ]
+
+    private static let molten3DSyswow64Files: [String] = [
+        "d3d9.dll", "libc++.dll", "libunwind.dll", "libwinpthread-1.dll"
+    ]
+
+    var resolvedMolten3DURL: URL? {
+        let activeRuntime = runtimeInfo ?? resolveActiveRuntime()
+        let candidates: [URL] = [
+            state.customMolten3DPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) },
+            activeRuntime?.molten3DDllPath,
+            paths.molten3DBackendURL
+        ].compactMap { $0 }
+
+        for dir in candidates {
+            if Self.isValidMolten3DDirectory(dir) {
+                return dir
+            }
+        }
+        return nil
+    }
+
+    var isMolten3DAvailable: Bool {
+        resolvedMolten3DURL != nil
+    }
+
+    var effectiveGraphicsBackend: GraphicsBackend {
+        if state.graphicsBackend == .molten3d && isMolten3DAvailable {
+            return .molten3d
+        }
+        return .dxmt
+    }
+
+    var molten3DVersionSummary: String? {
+        guard let dir = resolvedMolten3DURL else { return nil }
+        let manifestURL = dir.appendingPathComponent("manifest.json")
+        if let data = try? Data(contentsOf: manifestURL),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let name = obj["name"] as? String, !name.isEmpty {
+            return name
+        }
+        return dir.lastPathComponent
+    }
+
+    private static func isValidMolten3DDirectory(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        let required = [
+            "wine/d3d11.dll",
+            "wine/dxgi.dll",
+            "wine/d3d12.dll.so",
+            "backend/Molten3D-metal.so"
+        ]
+        return required.allSatisfy { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+    }
+
+    func setGraphicsBackend(_ backend: GraphicsBackend) {
+        guard !phase.isRunningOrTransitioning else {
+            statusBannerMessage = "请先关闭正在运行的游戏，再切换渲染后端。"
+            return
+        }
+        if backend == .molten3d && !isMolten3DAvailable {
+            statusBannerMessage = "当前运行时未内置 Molten3D 后端，请先升级运行时至 Vw 1.0.3 或点击「导入 Molten3D」。"
+            return
+        }
+        state.graphicsBackend = backend
+        saveState()
+        syncGraphicsBackendIntoPrefix()
+        if backend == .molten3d {
+            statusBannerMessage = "已切换渲染后端至 Molten3D（\(molten3DVersionSummary ?? "内置后端")），下次启动生效"
+        } else {
+            statusBannerMessage = "已切换渲染后端回 DXMT，并还原系统 DLL，下次启动生效"
+        }
+    }
+
+    func chooseOrImportMolten3DBackend() {
+        guard !phase.isRunningOrTransitioning else {
+            statusBannerMessage = "请先关闭正在运行的游戏，再导入渲染后端。"
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "选择 Molten3D 后端目录或 .tzst 压缩包"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let selected = panel.url else { return }
+
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: selected.path, isDirectory: &isDir)
+
+        if isDir.boolValue {
+            if Self.isValidMolten3DDirectory(selected) {
+                state.customMolten3DPath = selected.path
+                saveState()
+                objectWillChange.send()
+                statusBannerMessage = "已关联 Molten3D 目录：\(selected.lastPathComponent)"
+            } else {
+                statusBannerMessage = "所选目录不是有效的 Molten3D 后端（缺少 wine/d3d11.dll 或 backend/Molten3D-metal.so）"
+            }
+            return
+        }
+
+        let lower = selected.lastPathComponent.lowercased()
+        guard lower.hasSuffix(".tzst") || lower.hasSuffix(".tar.zst") else {
+            statusBannerMessage = "请选择 Molten3D 目录或 .tzst / .tar.zst 压缩包。"
+            return
+        }
+
+        let fm = FileManager.default
+        let staging = paths.cacheURL.appendingPathComponent("molten3d-import-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            proc.arguments = ["--zstd", "-xf", selected.path, "-C", staging.path]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else {
+                try? fm.removeItem(at: staging)
+                statusBannerMessage = "解压 Molten3D 压缩包失败（退出码 \(proc.terminationStatus)）。"
+                return
+            }
+
+            let sourceRoot: URL
+            if Self.isValidMolten3DDirectory(staging) {
+                sourceRoot = staging
+            } else if let nested = (try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil))?.first(where: { Self.isValidMolten3DDirectory($0) }) {
+                sourceRoot = nested
+            } else {
+                try? fm.removeItem(at: staging)
+                statusBannerMessage = "压缩包内未找到有效的 Molten3D 后端结构。"
+                return
+            }
+
+            try fm.createDirectory(at: paths.backendsURL, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: paths.molten3DBackendURL.path) {
+                try fm.removeItem(at: paths.molten3DBackendURL)
+            }
+            try fm.moveItem(at: sourceRoot, to: paths.molten3DBackendURL)
+            try? fm.removeItem(at: staging)
+
+            state.customMolten3DPath = nil
+            saveState()
+            objectWillChange.send()
+            statusBannerMessage = "已导入 Molten3D 后端（\(molten3DVersionSummary ?? "molten3d")），可在下方切换启用"
+        } catch {
+            try? fm.removeItem(at: staging)
+            statusBannerMessage = "导入 Molten3D 失败：\(error.localizedDescription)"
+        }
+    }
+
+    func clearCustomMolten3DPath() {
+        state.customMolten3DPath = nil
+        if !isMolten3DAvailable && state.graphicsBackend == .molten3d {
+            state.graphicsBackend = .dxmt
+        }
+        saveState()
+        syncGraphicsBackendIntoPrefix()
+        objectWillChange.send()
+        statusBannerMessage = "已恢复默认 Molten3D 后端路径"
+    }
+
+    /// Safely link Molten3D DLLs into system32/syswow64 with full backup, or cleanly restore DXMT originals.
+    private func syncGraphicsBackendIntoPrefix() {
+        let fm = FileManager.default
+        let system32 = paths.driveCURL.appendingPathComponent("windows/system32", isDirectory: true)
+        let syswow64 = paths.driveCURL.appendingPathComponent("windows/syswow64", isDirectory: true)
+        guard fm.fileExists(atPath: system32.path) else { return }
+
+        let backupRoot = paths.prefixURL.appendingPathComponent(".val-wine-gfx-backup", isDirectory: true)
+        let backupSys32 = backupRoot.appendingPathComponent("system32", isDirectory: true)
+        let backupWow64 = backupRoot.appendingPathComponent("syswow64", isDirectory: true)
+
+        func isSymlink(_ url: URL) -> Bool {
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let type = attrs[.type] as? FileAttributeType else { return false }
+            return type == .typeSymbolicLink
+        }
+
+        func restoreDir(targetDir: URL, backupDir: URL, files: [String]) {
+            for name in files {
+                let dst = targetDir.appendingPathComponent(name)
+                let bak = backupDir.appendingPathComponent(name)
+                if isSymlink(dst) {
+                    try? fm.removeItem(at: dst)
+                }
+                if fm.fileExists(atPath: bak.path) && !fm.fileExists(atPath: dst.path) {
+                    try? fm.copyItem(at: bak, to: dst)
+                }
+            }
+        }
+
+        func linkDir(srcDir: URL, targetDir: URL, backupDir: URL, files: [String]) {
+            guard fm.fileExists(atPath: targetDir.path) else { return }
+            try? fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+            for name in files {
+                let src = srcDir.appendingPathComponent(name)
+                guard fm.fileExists(atPath: src.path) else { continue }
+                let dst = targetDir.appendingPathComponent(name)
+                let bak = backupDir.appendingPathComponent(name)
+
+                if isSymlink(dst) {
+                    try? fm.removeItem(at: dst)
+                } else if fm.fileExists(atPath: dst.path) {
+                    if !fm.fileExists(atPath: bak.path) {
+                        try? fm.copyItem(at: dst, to: bak)
+                    }
+                    try? fm.removeItem(at: dst)
+                }
+                try? fm.createSymbolicLink(atPath: dst.path, withDestinationPath: src.path)
+            }
+        }
+
+        if effectiveGraphicsBackend == .molten3d, let m3dURL = resolvedMolten3DURL {
+            linkDir(
+                srcDir: m3dURL.appendingPathComponent("wine", isDirectory: true),
+                targetDir: system32,
+                backupDir: backupSys32,
+                files: Self.molten3DSystem32Files
+            )
+            linkDir(
+                srcDir: m3dURL.appendingPathComponent("wine-wow64", isDirectory: true),
+                targetDir: syswow64,
+                backupDir: backupWow64,
+                files: Self.molten3DSyswow64Files
+            )
+        } else {
+            restoreDir(targetDir: system32, backupDir: backupSys32, files: Self.molten3DSystem32Files)
+            restoreDir(targetDir: syswow64, backupDir: backupWow64, files: Self.molten3DSyswow64Files)
+        }
+    }
+
+    func chooseDevRuntimeDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择本地开发 Wine 运行库目录（包含 bin/wine）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        let wine = dir.appendingPathComponent("bin/wine", isDirectory: false)
+        let server = dir.appendingPathComponent("bin/wineserver", isDirectory: false)
+        guard FileManager.default.isExecutableFile(atPath: wine.path),
+              FileManager.default.isExecutableFile(atPath: server.path) else {
+            statusBannerMessage = "所选目录不是有效的 Wine 运行库（缺少 bin/wine 或 bin/wineserver）"
+            return
+        }
+        state.devRuntimePath = dir.path
+        runtimeInfo = resolveActiveRuntime()
         saveState()
         statusBannerMessage = state.developerMode
-            ? "已开启开发者模式：下次启动自动抓取全量诊断日志（-all,err+all,warn/fixme/trace+ntoskrnl,trace+service）"
-            : "已切回正常模式：下次启动恢复 WINEDEBUG=-all 静默运行"
+            ? "已切换开发版运行库至：\(dir.lastPathComponent)（共享现有游戏数据）"
+            : "已保存本地开发运行库：\(dir.lastPathComponent)（开启开发者模式后自动生效）"
+    }
+
+    func clearDevRuntimeDirectory() {
+        state.devRuntimePath = nil
+        runtimeInfo = resolveActiveRuntime()
+        saveState()
+        statusBannerMessage = "已清除本地开发运行库配置，将始终使用云端托管运行库"
     }
 
     func setLauncherUIScalePercent(_ percent: Int) {

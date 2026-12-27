@@ -35,6 +35,18 @@ enum MacOSPermissionState: Equatable {
     }
 }
 
+enum GraphicsBackend: String, Codable, CaseIterable, Equatable {
+    case dxmt = "dxmt"
+    case molten3d = "molten3d"
+
+    var displayName: String {
+        switch self {
+        case .dxmt: return "DXMT"
+        case .molten3d: return "Molten3D"
+        }
+    }
+}
+
 /// Persisted state stored at ~/Library/Application Support/Val-Wine/config/state.json
 struct ContainerState: Codable, Equatable {
     var isInstalled: Bool = false
@@ -47,6 +59,12 @@ struct ContainerState: Codable, Equatable {
     var containerInitialized: Bool = false
     var lastLaunchedAt: Date? = nil
     var customRuntimePath: String? = nil
+    /// Local developer runtime directory (only active when developerMode == true; shares prefix & game data)
+    var devRuntimePath: String? = nil
+    /// Graphics translation backend (switchable directly in Settings; defaults to DXMT)
+    var graphicsBackend: GraphicsBackend = .dxmt
+    /// Optional custom Molten3D backend directory (defaults to built-in runtime/lib/gfx-molten3d or backends/molten3d)
+    var customMolten3DPath: String? = nil
     var installedRuntimeVersion: String? = nil
     var runtimeUpdateBaseURL: String? = nil
     var isAnnouncementCollapsed: Bool = false
@@ -67,6 +85,9 @@ struct ContainerState: Codable, Equatable {
         containerInitialized = try c.decodeIfPresent(Bool.self, forKey: .containerInitialized) ?? false
         lastLaunchedAt = try c.decodeIfPresent(Date.self, forKey: .lastLaunchedAt)
         customRuntimePath = try c.decodeIfPresent(String.self, forKey: .customRuntimePath)
+        devRuntimePath = try c.decodeIfPresent(String.self, forKey: .devRuntimePath)
+        graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? .dxmt
+        customMolten3DPath = try c.decodeIfPresent(String.self, forKey: .customMolten3DPath)
         installedRuntimeVersion = try c.decodeIfPresent(String.self, forKey: .installedRuntimeVersion)
         runtimeUpdateBaseURL = try c.decodeIfPresent(String.self, forKey: .runtimeUpdateBaseURL)
         isAnnouncementCollapsed = try c.decodeIfPresent(Bool.self, forKey: .isAnnouncementCollapsed) ?? false
@@ -134,6 +155,8 @@ struct ContainerPaths {
     let isDemoSession: Bool
     let rootURL: URL
     let managedRuntimeURL: URL
+    let backendsURL: URL
+    let molten3DBackendURL: URL
     let prefixURL: URL
     let gamesURL: URL
     let configURL: URL
@@ -160,6 +183,8 @@ struct ContainerPaths {
         let folderName = isDemoSession ? "Val-Wine-Demo" : "Val-Wine"
         self.rootURL = appSupport.appendingPathComponent(folderName, isDirectory: true)
         self.managedRuntimeURL = rootURL.appendingPathComponent("runtime", isDirectory: true)
+        self.backendsURL = rootURL.appendingPathComponent("backends", isDirectory: true)
+        self.molten3DBackendURL = backendsURL.appendingPathComponent("molten3d", isDirectory: true)
         self.prefixURL = rootURL.appendingPathComponent("prefix", isDirectory: true)
         self.gamesURL = rootURL.appendingPathComponent("games", isDirectory: true)
         self.configURL = rootURL.appendingPathComponent("config", isDirectory: true)
@@ -202,11 +227,17 @@ struct WineRuntimeInfo: Equatable {
 
     var libURL: URL { rootURL.appendingPathComponent("lib", isDirectory: true) }
     var dxmtDllPath: URL { libURL.appendingPathComponent("gfx-dxmt", isDirectory: true) }
+    var molten3DDllPath: URL { libURL.appendingPathComponent("gfx-molten3d", isDirectory: true) }
     var vulkanICDURL: URL { rootURL.appendingPathComponent("share/vulkan/icd.d/MoltenVK_icd.json", isDirectory: false) }
 }
 
 enum RuntimeResolver {
-    static func resolve(paths: ContainerPaths, customPath: String? = nil) -> WineRuntimeInfo? {
+    static func resolve(
+        paths: ContainerPaths,
+        customPath: String? = nil,
+        devRuntimePath: String? = nil,
+        preferDevRuntime: Bool = false
+    ) -> WineRuntimeInfo? {
         var candidates: [(URL, String)] = []
 
         if paths.isDemoSession {
@@ -218,15 +249,20 @@ enum RuntimeResolver {
                 candidates.append((URL(fileURLWithPath: envPath, isDirectory: true), "环境变量 VAL_WINE_RUNTIME"))
             }
 
-            // 2. Persisted custom runtime path
+            // 2. Local developer runtime (only active when Developer Mode is enabled; shares user prefix & game data)
+            if preferDevRuntime, let devRuntimePath, !devRuntimePath.isEmpty {
+                candidates.append((URL(fileURLWithPath: devRuntimePath, isDirectory: true), "本地开发运行库"))
+            }
+
+            // 3. Persisted custom runtime path
             if let customPath, !customPath.isEmpty {
                 candidates.append((URL(fileURLWithPath: customPath, isDirectory: true), "自定义运行时"))
             }
 
-            // 3. Managed cloud-updated runtime in ~/Library/Application Support/Val-Wine/runtime (primary)
+            // 4. Managed cloud-updated runtime in ~/Library/Application Support/Val-Wine/runtime (primary)
             candidates.append((paths.managedRuntimeURL, "云端托管运行时"))
 
-            // 4. Optional offline embedded runtime inside Val-Wine.app/Contents/Resources/runtime
+            // 5. Optional offline embedded runtime inside Val-Wine.app/Contents/Resources/runtime
             if let resourceURL = Bundle.main.resourceURL {
                 candidates.append((resourceURL.appendingPathComponent("runtime", isDirectory: true), "内置运行时"))
             }

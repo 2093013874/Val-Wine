@@ -266,6 +266,34 @@ struct MainContentView: View {
                         .transition(.opacity.combined(with: .move(edge: .trailing)))
                     }
 
+                    Button(action: {
+                        manager.refreshMacOSPermissionStates()
+                        manager.showSettingsSheet = true
+                    }) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(manager.effectiveGraphicsBackend == .molten3d ? Color(hex: 0x38BDF8) : Color(hex: 0x34D399))
+                                .frame(width: 6, height: 6)
+                            Text(manager.effectiveGraphicsBackend.displayName)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .tracking(0.4)
+                        }
+                        .foregroundStyle(.white.opacity(0.86))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.black.opacity(0.38))
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("当前渲染后端：\(manager.effectiveGraphicsBackend.displayName)（点击打开设置切换）")
+                    .onHover { hovering in
+                        if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                    }
+
                     Button(action: { manager.toggleDeveloperMode() }) {
                         HStack(spacing: 7) {
                             Circle()
@@ -273,7 +301,9 @@ struct MainContentView: View {
                                 .frame(width: 7, height: 7)
                                 .shadow(color: manager.state.developerMode ? Color(hex: 0xF59E0B).opacity(0.85) : .clear, radius: 5)
 
-                            Text(manager.state.developerMode ? "开发者模式 · 开" : "开发者模式")
+                            Text(manager.state.developerMode
+                                 ? (manager.isUsingDevRuntime ? "开发版运行库 · 开" : "开发者模式 · 开")
+                                 : "开发者模式")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .tracking(0.6)
                         }
@@ -291,7 +321,11 @@ struct MainContentView: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help(manager.state.developerMode ? "当前：开发者模式（启动游戏自动抓取全量诊断日志）" : "当前：正常模式（WINEDEBUG=-all）")
+                    .help(manager.state.developerMode
+                          ? (manager.isUsingDevRuntime
+                             ? "当前：开发版运行库（\(manager.runtimeInfo?.rootURL.lastPathComponent ?? "") · 后端 \(manager.effectiveGraphicsBackend.displayName)，共享游戏数据 + 诊断日志）"
+                             : "当前：开发者模式（后端 \(manager.effectiveGraphicsBackend.displayName) + 全量诊断日志）")
+                          : "当前：用户版云端运行库（后端 \(manager.effectiveGraphicsBackend.displayName) · WINEDEBUG=-all）")
                     .onHover { hovering in
                         if hovering { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
                     }

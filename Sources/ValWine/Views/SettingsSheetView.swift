@@ -109,14 +109,133 @@ struct SettingsSheetView: View {
 
                             Divider().overlay(Color.white.opacity(0.08))
 
+                            // Graphics Backend Switcher (DXMT / Molten3D — available to all users)
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("渲染后端切换（DXMT / Molten3D）")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Text(
+                                            manager.isMolten3DAvailable
+                                                ? "已就绪：Molten3D（\(manager.molten3DVersionSummary ?? "内置")），切换时自动备份与还原系统 DLL"
+                                                : "当前运行时未内置 Molten3D，可更新运行时至 Vw 1.0.3 或手动导入 .tzst / 目录"
+                                        )
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.white.opacity(0.58))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer()
+                                    if manager.state.customMolten3DPath != nil {
+                                        Button("重置") {
+                                            manager.clearCustomMolten3DPath()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(Color.white.opacity(0.08))
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+                                    Button("自定义导入") {
+                                        manager.chooseOrImportMolten3DBackend()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.12))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                }
+
+                                HStack(spacing: 8) {
+                                    ForEach(GraphicsBackend.allCases, id: \.self) { backend in
+                                        let isSelected = manager.effectiveGraphicsBackend == backend
+                                        let isDisabled = (backend == .molten3d && !manager.isMolten3DAvailable)
+                                        Button(action: { manager.setGraphicsBackend(backend) }) {
+                                            HStack(spacing: 6) {
+                                                Circle()
+                                                    .fill(isSelected ? .white : (isDisabled ? Color.white.opacity(0.20) : Color.white.opacity(0.38)))
+                                                    .frame(width: 6, height: 6)
+                                                Text(backend == .dxmt ? "DXMT（默认稳定）" : "Molten3D（实验）")
+                                                    .font(.system(size: 11.5, weight: isSelected ? .bold : .medium))
+                                            }
+                                            .foregroundStyle(isSelected ? .white : (isDisabled ? .white.opacity(0.35) : .white.opacity(0.78)))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 6.5)
+                                            .background(isSelected ? Color.valRed : Color.white.opacity(0.06))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 5)
+                                                    .stroke(isSelected ? Color.valRed : Color.white.opacity(0.12), lineWidth: 1)
+                                            )
+                                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isDisabled)
+                                    }
+                                }
+                            }
+                            .padding(.vertical, 2)
+
+                            Divider().overlay(Color.white.opacity(0.08))
+
                             settingToggleRow(
-                                title: "开发者诊断模式",
-                                subtitle: "开启后启动游戏自动抓取详细诊断日志（正常游玩建议关闭）",
+                                title: "开发者模式（开发运行库 + 诊断日志）",
+                                subtitle: manager.isUsingDevRuntime
+                                    ? "当前已切换至本地开发运行库（共享现有游戏数据）并抓取诊断日志"
+                                    : "开启后可使用本地开发运行库并抓取详细诊断日志，绝不影响游戏数据",
                                 isOn: Binding(
                                     get: { manager.state.developerMode },
                                     set: { _ in manager.toggleDeveloperMode() }
                                 )
                             )
+
+                            if manager.state.developerMode {
+                                Divider().overlay(Color.white.opacity(0.08))
+
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("本地开发运行库（仅开发者模式生效）")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                        Text(manager.state.devRuntimePath ?? "未配置（沿用云端运行库）")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.55))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    if manager.state.devRuntimePath != nil {
+                                        Button("清除") {
+                                            manager.clearDevRuntimeDirectory()
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.white.opacity(0.08))
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                    }
+                                    Button("选择目录") {
+                                        manager.chooseDevRuntimeDirectory()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(Color.valRed.opacity(0.85))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                }
+                                .padding(.vertical, 2)
+                            }
                         }
                     }
 
