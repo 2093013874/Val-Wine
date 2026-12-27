@@ -10,7 +10,7 @@ struct RuntimeUpdateSheetView: View {
 
     private var currentVersionLabel: String {
         if let v = manager.localRuntimeVersion, !v.isEmpty {
-            return "v\(v)"
+            return "Vw \(v)"
         }
         return manager.runtimeInfo == nil ? "未安装" : "自定义 / 未知版本"
     }
@@ -65,13 +65,13 @@ struct RuntimeUpdateSheetView: View {
             // Version summary: Launcher App vs Wine Runtime clearly separated
             VStack(spacing: 8) {
                 HStack(spacing: 12) {
-                    versionBadge(label: "启动器本体（当前）", value: "v\(manager.currentLauncherVersion)", highlight: false)
+                    versionBadge(label: "启动器本体（当前）", value: "L \(manager.currentLauncherVersion)", highlight: false)
                     Image(systemName: "arrow.right")
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(.white.opacity(0.45))
                     versionBadge(
                         label: "启动器本体（云端）",
-                        value: manifest?.launcherLatest.map { "v\($0.version)" } ?? "v\(manager.currentLauncherVersion)",
+                        value: manifest?.launcherLatest.map { "L \($0.version)" } ?? "L \(manager.currentLauncherVersion)",
                         highlight: manager.hasLauncherUpdate
                     )
                 }
@@ -83,7 +83,7 @@ struct RuntimeUpdateSheetView: View {
                         .foregroundStyle(.white.opacity(0.45))
                     versionBadge(
                         label: "Wine 运行时（云端）",
-                        value: manifest.map { "v\($0.version)" } ?? (manager.isCheckingUpdate ? "检测中..." : "未获取"),
+                        value: manifest.map { "Vw \($0.version)" } ?? (manager.isCheckingUpdate ? "检测中..." : "未获取"),
                         highlight: manager.hasRuntimeUpdate
                     )
                 }
@@ -228,7 +228,7 @@ struct RuntimeUpdateSheetView: View {
                         Image(systemName: "sparkles")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(Color(hex: 0xFBBF24))
-                        Text("启动器本体有新版：v\(manager.currentLauncherVersion) → v\(launcherLatest.version)")
+                        Text("启动器本体有新版：L \(manager.currentLauncherVersion) → L \(launcherLatest.version)")
                             .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(Color(hex: 0xFEF3C7))
                         Spacer()

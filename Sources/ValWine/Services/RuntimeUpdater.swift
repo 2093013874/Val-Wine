@@ -221,7 +221,7 @@ final class RuntimeUpdater: @unchecked Sendable {
                 mode: .hotUpdate,
                 fraction: 0.04,
                 title: "正在拉取文件校验清单...",
-                detail: "比对本地运行时与云端 v\(manifest.version) 的差异"
+                detail: "比对本地运行时与云端 Vw \(manifest.version) 的差异"
             ))
 
             if let filesManifest = try? await fetchFilesManifest(ref: filesRef, baseURL: base) {
@@ -517,7 +517,7 @@ final class RuntimeUpdater: @unchecked Sendable {
         onProgress(RuntimeUpdateProgress(
             mode: mode,
             fraction: 0.05,
-            title: "正在下载 Val-Wine 运行时 v\(manifest.version)...",
+            title: "正在下载 Val-Wine 运行时 Vw \(manifest.version)...",
             detail: "全量压缩包（\(Self.formatBytes(expectedTotal))）"
         ))
 
@@ -531,7 +531,7 @@ final class RuntimeUpdater: @unchecked Sendable {
             onProgress(RuntimeUpdateProgress(
                 mode: mode,
                 fraction: 0.05 + 0.65 * ratio,
-                title: "正在下载运行时 v\(manifest.version)...",
+                title: "正在下载运行时 Vw \(manifest.version)...",
                 detail: detail
             ))
         }
@@ -623,7 +623,7 @@ final class RuntimeUpdater: @unchecked Sendable {
         onProgress(RuntimeUpdateProgress(
             mode: mode,
             fraction: 0.95,
-            title: "运行时 v\(manifest.version) 解压就绪",
+            title: "运行时 Vw \(manifest.version) 解压就绪",
             detail: "准备同步容器系统库..."
         ))
     }
@@ -662,7 +662,7 @@ final class RuntimeUpdater: @unchecked Sendable {
         defer { try? fm.removeItem(at: localZip) }
 
         let expectedSize = info.size ?? 0
-        onProgress(0.05, "正在下载启动器 v\(info.version)...")
+        onProgress(0.05, "正在下载启动器 L \(info.version)...")
         let startTime = Date()
         try await downloadFile(from: archiveURL, to: localZip) { written, total in
             let denom = total > 0 ? total : max(1, expectedSize)
@@ -728,7 +728,7 @@ final class RuntimeUpdater: @unchecked Sendable {
             throw RuntimeUpdaterError.verificationFailed(msg.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
-        onProgress(1.0, "校验通过，正在原子替换并重启 Val-Wine v\(info.version)...")
+        onProgress(1.0, "校验通过，正在原子替换并重启 Val-Wine L \(info.version)...")
         return stagedApp
     }
 

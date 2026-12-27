@@ -225,7 +225,7 @@ struct OnboardingCardView: View {
 
                 Text(
                     manager.latestManifest.map {
-                        "最新版本 v\($0.version)（全量包约 \(RuntimeUpdater.formatBytes($0.fullArchive.size))），下载解压后即可拖入官方安装包。"
+                        "最新版本 Vw \($0.version)（全量包约 \(RuntimeUpdater.formatBytes($0.fullArchive.size))），下载解压后即可拖入官方安装包。"
                     } ?? "从 Cloudflare R2（dl.yuxi0625.top）自动拉取最新版 ARM64EC Wine 运行时，后续自动支持文件级热更新。"
                 )
                 .font(.system(size: 11.5))

@@ -21,7 +21,7 @@ struct SettingsSheetView: View {
 
                 Spacer()
 
-                Text("启动器 v\(manager.currentLauncherVersion)\(manager.localRuntimeVersion.map { " · 运行时 v\($0)" } ?? "")")
+                Text("启动器 L \(manager.currentLauncherVersion)\(manager.localRuntimeVersion.map { " · 运行时 Vw \($0)" } ?? "")")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.60))
                     .padding(.horizontal, 9)

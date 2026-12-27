@@ -605,15 +605,15 @@ struct MainContentView: View {
             return "检查更新..."
         }
         if let launcher = manager.latestManifest?.launcherLatest, manager.hasLauncherUpdate {
-            return manager.isLauncherForceUpdateRequired ? "必须更新 v\(launcher.version)" : "启动器可更新 v\(launcher.version)"
+            return manager.isLauncherForceUpdateRequired ? "必须更新 L \(launcher.version)" : "启动器可更新 L \(launcher.version)"
         }
         if let latest = manager.latestManifest, manager.hasRuntimeUpdate {
-            return manager.isForceUpdateRequired ? "必须更新 RT v\(latest.version)" : "运行时可更新 v\(latest.version)"
+            return manager.isForceUpdateRequired ? "必须更新 Vw \(latest.version)" : "运行时可更新 Vw \(latest.version)"
         }
         if let local = manager.localRuntimeVersion, !local.isEmpty {
-            return "v\(manager.currentLauncherVersion) · RT v\(local)"
+            return "L \(manager.currentLauncherVersion) · Vw \(local)"
         }
-        return "v\(manager.currentLauncherVersion)"
+        return "L \(manager.currentLauncherVersion)"
     }
 
     private var ctaLabel: String {

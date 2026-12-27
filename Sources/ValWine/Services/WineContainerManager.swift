@@ -125,7 +125,7 @@ final class WineContainerManager: ObservableObject {
         }
         return RuntimeManifest.AnnouncementInfo(
             title: "Val-Wine 使用公告",
-            date: "v\(currentLauncherVersion)",
+            date: "L \(currentLauncherVersion)",
             content: """
             • 支持云端运行环境自动下载与文件级热更新，更新全程保留已下载的游戏本体与个人配置。
             • 点击左上角「设置」可调整 4:3 拉伸、Metal HUD、打开容器目录，或一键重新授权麦克风与输入监控权限。
@@ -295,7 +295,44 @@ final class WineContainerManager: ObservableObject {
             try dxmtConf.write(to: paths.dxmtConfigURL, atomically: true, encoding: .utf8)
         }
 
+        healLegacyContainerRegistriesIfNeeded()
         saveState()
+    }
+
+    /// Clean up legacy registry entries in existing containers (unblock msmpeg2vdec for tutorial/media playback
+    /// and unwrap recursively nested audio device names in system.reg).
+    private func healLegacyContainerRegistriesIfNeeded() {
+        let fm = FileManager.default
+
+        let userRegURL = paths.prefixURL.appendingPathComponent("user.reg")
+        if fm.fileExists(atPath: userRegURL.path),
+           let raw = Self.readRegistryText(at: userRegURL),
+           raw.contains("\"msmpeg2vdec\"=\"\"") {
+            var cleaned = raw.replacingOccurrences(of: "\"msmpeg2vdec\"=\"\"\r\n", with: "")
+            cleaned = cleaned.replacingOccurrences(of: "\"msmpeg2vdec\"=\"\"\n", with: "")
+            if cleaned != raw {
+                try? cleaned.write(to: userRegURL, atomically: true, encoding: .utf8)
+            }
+        }
+
+        if fm.fileExists(atPath: paths.systemRegURL.path),
+           let raw = Self.readRegistryText(at: paths.systemRegURL),
+           raw.contains("Speakers (Speakers (") || raw.contains("Microphone (Microphone (") {
+            var cleaned = raw
+            for word in ["Speakers", "Microphone"] {
+                if let regex = try? NSRegularExpression(pattern: "\(word) \\(\(word) \\(([^\"\\n]*)\\)\\)(?=\")") {
+                    for _ in 0..<24 {
+                        let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+                        let next = regex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "\(word) ($1)")
+                        if next == cleaned { break }
+                        cleaned = next
+                    }
+                }
+            }
+            if cleaned != raw {
+                try? cleaned.write(to: paths.systemRegURL, atomically: true, encoding: .utf8)
+            }
+        }
     }
 
     /// Build clean, isolated Wine environment dictionary for our independent container
@@ -315,9 +352,9 @@ final class WineContainerManager: ObservableObject {
 
         env["WINEPREFIX"] = paths.prefixURL.path
         env["WINEDEBUG"] = state.developerMode
-            ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,err+mmdevapi,warn+mmdevapi,err+coreaudio,warn+coreaudio,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,trace+ntoskrnl,trace+service,-unwind,-virtual"
+            ? "+timestamp,-all,err+all,warn+ntoskrnl,warn+service,warn+module,err+mmdevapi,warn+mmdevapi,err+coreaudio,warn+coreaudio,fixme+ntoskrnl,fixme+wintrust,fixme+crypt32,fixme+bcrypt,fixme+secur32,fixme+wbemprox,fixme+advapi32,fixme+mfplat,fixme+mf,fixme+mfreadwrite,warn+mfplat,fixme+xaudio2,trace+ntoskrnl,trace+service,-unwind,-virtual"
             : "-all"
-        env["WINEDLLOVERRIDES"] = "winegstreamer,msmpeg2vdec,nvngx="
+        env["WINEDLLOVERRIDES"] = "winegstreamer,nvngx="
         env["CROSS86_CONFIG"] = "C:\\windows\\cross86-config.json"
         env["DYLD_FALLBACK_LIBRARY_PATH"] = runtime.libURL.path
         env["VK_ICD_FILENAMES"] = runtime.vulkanICDURL.path
@@ -597,7 +634,7 @@ final class WineContainerManager: ObservableObject {
         "LogPixels"=dword:\(dpiHex)\r\n\r\n\
         [HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]\r\n\
         "winegstreamer"=""\r\n\
-        "msmpeg2vdec"=""\r\n\
+        "msmpeg2vdec"=-\r\n\
         "nvngx"=""\r\n\r\n\
         [HKEY_CURRENT_USER\\Software\\Wine\\AppDefaults\\VALORANT-Win64-Shipping.exe\\DllOverrides]\r\n\
         "*cross_core64"=""\r\n\
@@ -1134,14 +1171,14 @@ final class WineContainerManager: ObservableObject {
 
             if isForceUpdateRequired {
                 statusBannerMessage = isLauncherForceUpdateRequired
-                    ? "发现必须升级的新版启动器 v\(manifest.launcherLatest?.version ?? "")"
-                    : "发现必须升级的运行时 v\(manifest.version)"
+                    ? "发现必须升级的新版启动器 L \(manifest.launcherLatest?.version ?? "")"
+                    : "发现必须升级的运行时 Vw \(manifest.version)"
                 showUpdateSheet = true
             } else if hasLauncherUpdate {
-                statusBannerMessage = "发现新版启动器 v\(manifest.launcherLatest?.version ?? "")"
+                statusBannerMessage = "发现新版启动器 L \(manifest.launcherLatest?.version ?? "")"
                 showUpdateSheet = true
             } else if hasRuntimeUpdate {
-                statusBannerMessage = "发现云端新版运行时 v\(manifest.version)"
+                statusBannerMessage = "发现云端新版运行时 Vw \(manifest.version)"
                 if !silent {
                     showUpdateSheet = true
                 } else if runtimeInfo != nil {
@@ -1149,7 +1186,7 @@ final class WineContainerManager: ObservableObject {
                     showUpdateSheet = true
                 }
             } else if !silent {
-                statusBannerMessage = "启动器 v\(currentLauncherVersion) 与运行时 v\(manifest.version) 均已是最新版本"
+                statusBannerMessage = "启动器 L \(currentLauncherVersion) 与运行时 Vw \(manifest.version) 均已是最新版本"
                 showUpdateSheet = true
             }
         } catch {
@@ -1218,11 +1255,11 @@ final class WineContainerManager: ObservableObject {
                 self.updateProgress = RuntimeUpdateProgress(
                     mode: mode,
                     fraction: 1.0,
-                    title: "运行时 v\(manifest.version) 已就绪",
+                    title: "运行时 Vw \(manifest.version) 已就绪",
                     detail: "\(mode.rawValue)完成"
                 )
                 self.isUpdatingRuntime = false
-                self.statusBannerMessage = "已完成\(mode.rawValue)：Val-Wine 运行时 v\(manifest.version)"
+                self.statusBannerMessage = "已完成\(mode.rawValue)：Val-Wine 运行时 Vw \(manifest.version)"
                 self.errorMessage = nil
                 self.showUpdateSheet = false
             } catch RuntimeUpdaterError.cancelled {
@@ -1256,7 +1293,7 @@ final class WineContainerManager: ObservableObject {
 
         launcherUpdateError = nil
         launcherUpdateProgress = 0.02
-        launcherUpdateStatus = "准备下载启动器 v\(info.version)..."
+        launcherUpdateStatus = "准备下载启动器 L \(info.version)..."
         isUpdatingLauncher = true
 
         launcherUpdateTask?.cancel()
